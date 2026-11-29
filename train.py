@@ -19,6 +19,9 @@ from evaluate import KAGGLE_TEST_SETS, device_for, evaluate, evaluate_checkpoint
 from models import Discriminator, VGGContent, VGGStyleDiscriminator, make_generator
 
 
+CONTENT_LOSSES = {"l1": F.l1_loss, "l2": F.mse_loss}
+
+
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--stage", choices=["srresnet", "srgan"], required=True)
@@ -47,9 +50,12 @@ def arguments():
     p.add_argument("--adam-beta1", type=float, default=0.9)
     p.add_argument("--adam-beta2", type=float, default=0.999)
     p.add_argument("--ema-decay", type=float, default=0.0, help="Generator EMA for evaluation, 0 disables")
+    p.add_argument("--content-loss", choices=CONTENT_LOSSES, default="l2",
+                   help="Distance for pixel and VGG feature losses (l1 = MAE, l2 = MSE)")
     p.add_argument("--pixel-weight", type=float, default=1.0, help="Pixel loss weight")
     p.add_argument("--vgg-weight", type=float, default=0.0, help="VGG feature loss weight")
-    p.add_argument("--vgg-layer", choices=["vgg22", "vgg54", "conv5_4"], default="vgg54")
+    p.add_argument("--vgg-layer", choices=VGGContent.feature_ends, default="vgg54",
+                   help="VGG19 features before ReLU (conv2_2, conv5_4) or after ReLU (vgg22, vgg54)")
     p.add_argument("--adv-weight", type=float, help="Adversarial weight, default 0 for SRResNet and 0.001 for SRGAN")
     p.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
     p.add_argument("--data-parallel", action="store_true", help="Split training batches across visible CUDA GPUs on one machine")
@@ -139,14 +145,15 @@ def update_batch(generator, discriminator, vgg, opt_g, opt_d, lr_image, target, 
         # BasicSR updates G first with D's batch statistics active.
         discriminator.train(msr).requires_grad_(False)
     loss = prediction.new_zeros(())
+    metric = "mse" if args.content_loss == "l2" else "l1"
     if args.pixel_weight:
-        pixel = F.l1_loss(prediction, target) if msr else F.mse_loss(prediction, target)
+        pixel = CONTENT_LOSSES[args.content_loss](prediction, target)
         loss = loss + args.pixel_weight * pixel
-        logs["pixel_l1" if msr else "pixel_mse"] = pixel.item()
+        logs[f"pixel_{metric}"] = pixel.item()
     if vgg is not None:
         feature = vgg(prediction, target)
         loss = loss + args.vgg_weight * feature
-        logs["vgg_l1" if msr else "vgg_mse"] = feature.item()
+        logs[f"vgg_{metric}"] = feature.item()
     if discriminator is not None:
         adversarial = F.softplus(-discriminator(prediction)).mean()
         loss = loss + args.adv_weight * adversarial
@@ -186,7 +193,7 @@ def train(args):
     validation_sample = [pair for pair in valid_pairs if pair[1] in valid_ids]
     steps_per_epoch = math.ceil(len(train_pairs) / args.batch_size)
     settings = {k: getattr(args, k) for k in (
-        "stage", "batch_size", "seed", "lr", "lr_drop_step", "pixel_weight",
+        "stage", "batch_size", "seed", "lr", "lr_drop_step", "content_loss", "pixel_weight",
         "vgg_weight", "vgg_layer", "adv_weight", "div2k_subset", "dataset")}
     split = {"train": [p[0] for p in train_pairs], "validation": [p[0] for p in valid_pairs]}
     stop = args.steps
@@ -221,7 +228,8 @@ def train(args):
         del checkpoint
     discriminator_class = VGGStyleDiscriminator if msr else Discriminator
     discriminator = discriminator_class().to(device) if args.adv_weight else None
-    vgg = VGGContent(args.vgg_layer, msr=msr).to(device) if args.vgg_weight else None
+    vgg = (VGGContent(args.vgg_layer, msr=msr, criterion=CONTENT_LOSSES[args.content_loss]).to(device)
+           if args.vgg_weight else None)
     perceptual = make_lpips(device) if args.lpips else None
     opt_g = optimizer(generator, args.lr, args.adam_beta1, args.adam_beta2)
     opt_d = optimizer(discriminator, args.lr, args.adam_beta1, args.adam_beta2) if discriminator is not None else None

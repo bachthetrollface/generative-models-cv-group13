@@ -50,7 +50,7 @@ class PilotTests(unittest.TestCase):
 
     def test_vgg_features_and_scaling_without_download(self):
         # Identity layers isolate preprocessing, feature amplitude, and stop-gradient behavior.
-        for name, count in [("vgg22", 9), ("vgg54", 36)]:
+        for name, count in [("conv2_2", 8), ("vgg22", 9), ("conv5_4", 35), ("vgg54", 36)]:
             layers = nn.Sequential(*(nn.Identity() for _ in range(37)))
             with patch("models.vgg19", return_value=SimpleNamespace(features=layers)):
                 vgg = VGGContent(name)
@@ -207,7 +207,11 @@ class PilotTests(unittest.TestCase):
                 with (result / "per-image.csv").open() as file:
                     self.assertEqual([row["id"] for row in csv.DictReader(file)], [key])
                 self.assertIn("sr_psnr_y", json.loads((result / "mean-scores.json").read_text()))
-                self.assertTrue((result / "preview.png").is_file())
+                with Image.open(result / "preview.png") as preview:
+                    for i, label in enumerate(("bicubic", "model", "hr")):
+                        with Image.open(result / "preview" / f"{label}.png") as frame:
+                            expected = preview.crop((i * 24, 20, (i + 1) * 24, 52))
+                            np.testing.assert_array_equal(np.asarray(frame), np.asarray(expected))
                 with Image.open(result / "sr" / f"{key}.png") as image:
                     self.assertEqual(image.size, (24, 32))
 
@@ -215,7 +219,7 @@ class PilotTests(unittest.TestCase):
         x, target = torch.ones(1, 3, 3, 3), torch.zeros(1, 3, 3, 3)
         for pixel_weight, vgg_weight in [(1, 0), (0, 2), (0.5, 3)]:
             g = nn.Conv2d(3, 3, 1)
-            args = SimpleNamespace(pixel_weight=pixel_weight, vgg_weight=vgg_weight)
+            args = SimpleNamespace(pixel_weight=pixel_weight, vgg_weight=vgg_weight, content_loss="l2")
             feature_loss = nn.MSELoss() if vgg_weight else None
             logs = update_batch(g, None, feature_loss, optimizer(g, 1e-4), None, x, target, args)
             self.assertEqual("pixel_mse" in logs, bool(pixel_weight))
@@ -226,7 +230,7 @@ class PilotTests(unittest.TestCase):
 
     def test_checkpoint_contains_only_generator_parameters_and_buffers(self):
         torch.manual_seed(7)
-        args = SimpleNamespace(pixel_weight=1.0, adv_weight=0.001)
+        args = SimpleNamespace(pixel_weight=1.0, adv_weight=0.001, content_loss="l2")
         x, y = torch.randn(2, 3, 4, 4), torch.randn(2, 3, 4, 4)
         g = nn.Sequential(nn.Conv2d(3, 3, 1), nn.BatchNorm2d(3))
         d = nn.Conv2d(3, 1, 1)

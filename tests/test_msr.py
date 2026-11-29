@@ -15,7 +15,7 @@ from torch import nn
 from div2k import TrainPatches
 from evaluate import main as evaluate_main
 from models import MSRResNet, VGGContent, VGGStyleDiscriminator
-from train import arguments, learning_rate, save_checkpoint, train
+from train import CONTENT_LOSSES, arguments, learning_rate, save_checkpoint, train, update_batch
 
 
 class MSRTests(unittest.TestCase):
@@ -40,6 +40,7 @@ class MSRTests(unittest.TestCase):
         pretrain, gan = self.launcher_args("msrgan", "--div2k-subset=unknown", "--no-lpips")
         for args in (standalone, pretrain, gan):
             self.assertEqual((args.arch, args.adam_beta2, args.ema_decay), ("msrresnet", 0.99, 0.999))
+            self.assertEqual(args.content_loss, "l2")
         for args in (standalone, pretrain):
             self.assertEqual((args.steps, args.lr, args.lr_cosine_period, args.lr_min),
                              (1_000_000, 2e-4, 250_000, 1e-7))
@@ -64,11 +65,12 @@ class MSRTests(unittest.TestCase):
         self.assertEqual(standalone.dataset, "df2k-ost")
         self.assertIsNone(standalone.val_images)
         self.assertTrue(standalone.test_kaggle)
-        pretrain, gan = self.launcher_args("msrgan", "--data-parallel", kaggle=True,
+        pretrain, gan = self.launcher_args("msrgan", "--data-parallel", "--content-loss", "l1", kaggle=True,
                                            DATA_ROOT="/custom/input", RUN_ROOT="/custom/output")
         for args in (pretrain, gan):
             self.assertEqual(args.data, Path("/custom/input"))
             self.assertTrue(args.data_parallel)
+            self.assertEqual(args.content_loss, "l1")
         self.assertFalse(pretrain.test_kaggle)
         self.assertTrue(gan.test_kaggle)
         self.assertEqual(gan.init_generator, "/custom/output/msrgan-pretrain/latest.pt")
@@ -100,7 +102,7 @@ class MSRTests(unittest.TestCase):
                 self.assertTrue((inputs[0] == 1).all())
                 torch.testing.assert_close(inputs, target[:, ::4, ::4])
 
-    def test_vgg_l1_before_relu_and_discriminator_shape(self):
+    def test_vgg_before_relu_and_discriminator_shape(self):
         features = nn.Sequential(*(nn.Identity() for _ in range(35)), nn.ReLU())
         with patch("models.vgg19", return_value=SimpleNamespace(features=features)):
             loss = VGGContent("conv5_4", msr=True)
@@ -108,12 +110,26 @@ class MSRTests(unittest.TestCase):
         y = torch.ones_like(x, requires_grad=True)
         torch.testing.assert_close(loss.encode(x), (x - loss.mean) / loss.std)
         distance = loss(x, y)
-        torch.testing.assert_close(distance, loss.std.reciprocal().mean())
+        torch.testing.assert_close(distance, loss.std.reciprocal().square().mean())
         distance.backward()
         self.assertIsNotNone(x.grad)
         self.assertIsNone(y.grad)
         with torch.no_grad():
             self.assertEqual(VGGStyleDiscriminator()(torch.rand(1, 3, 128, 128)).shape, (1, 1))
+
+    def test_content_loss_applies_to_pixels_and_vgg_features(self):
+        features = nn.Sequential(nn.Identity())
+        x = torch.zeros(1, 3, 4, 4)
+        target = torch.full_like(x, 0.5)
+        for name, metric, power in [("l1", "l1", 1), ("l2", "mse", 2)]:
+            with self.subTest(loss=name), patch("models.vgg19", return_value=SimpleNamespace(features=features)):
+                args, = self.launcher_args("msrgan", "--content-loss", name, GENERATOR="generator.pt")
+                vgg = VGGContent(args.vgg_layer, msr=True, criterion=CONTENT_LOSSES[args.content_loss])
+                generator = nn.Conv2d(3, 3, 1, bias=False)
+                opt = torch.optim.SGD(generator.parameters(), lr=0.01)
+                logs = update_batch(generator, None, vgg, opt, None, x, target, args, msr=True)
+                self.assertAlmostEqual(logs[f"pixel_{metric}"], 0.5 ** power)
+                self.assertAlmostEqual(logs[f"vgg_{metric}"], (0.5 / vgg.std).pow(power).mean().item(), places=5)
 
     def test_checkpoint_evaluation_uses_averaged_rgb_generator(self):
         model = MSRResNet()

@@ -115,10 +115,13 @@ class VGGStyleDiscriminator(nn.Sequential):
 
 
 class VGGContent(nn.Module):
-    def __init__(self, layer, *, msr=False):
+    feature_ends = {"conv2_2": 8, "vgg22": 9, "conv5_4": 35, "vgg54": 36}
+
+    def __init__(self, layer, *, msr=False, criterion=F.mse_loss):
         super().__init__()
         self.msr = msr
-        end = {"vgg22": 9, "vgg54": 36, "conv5_4": 35}[layer]
+        self.criterion = criterion
+        end = self.feature_ends[layer]
         self.features = vgg19(weights=VGG19_Weights.IMAGENET1K_V1).features[:end].eval()
         self.features.requires_grad_(False)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
@@ -132,5 +135,4 @@ class VGGContent(nn.Module):
     def forward(self, prediction, target):
         with torch.no_grad():
             reference = self.encode(target)
-        criterion = F.l1_loss if self.msr else F.mse_loss
-        return criterion(self.encode(prediction), reference)
+        return self.criterion(self.encode(prediction), reference)

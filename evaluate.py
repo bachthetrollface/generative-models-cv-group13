@@ -63,10 +63,12 @@ def save_preview(path, images):
         panels.append((label, image.crop((left, top, left + cw, top + ch))))
     out = Image.new("RGB", (cw * len(panels), ch + 20), "white")
     draw = ImageDraw.Draw(out)
+    crop_dir = path.with_suffix("")
+    crop_dir.mkdir(parents=True, exist_ok=True)
     for i, (label, panel) in enumerate(panels):
+        panel.save(crop_dir / f"{label.lower()}.png")
         draw.text((i * cw + 4, 3), label, fill="black")
         out.paste(panel, (i * cw, 20))
-    path.parent.mkdir(parents=True, exist_ok=True)
     out.save(path)
 
 
@@ -82,6 +84,7 @@ def evaluate(generator, pairs, device, crop_lr=0, preview=None, perceptual=None,
     if sr_dir is not None:
         sr_dir.mkdir(parents=True, exist_ok=True)
     rows = []
+    preview_images = None
     for index, pair in enumerate(pairs):
         lr, hr = read_pair(pair, crop_lr=crop_lr)
         inputs = rgb_tensor(lr).unsqueeze(0).to(device)
@@ -102,13 +105,16 @@ def evaluate(generator, pairs, device, crop_lr=0, preview=None, perceptual=None,
                     return image[None, :, 4:-4, 4:-4] * 2 - 1
                 row[f"{name}_lpips"] = perceptual(scaled(rgb), scaled(target)).item()
         rows.append(row)
-        show_preview = index == 0 and preview is not None
+        # Prefer the second sample, with the first as a fallback for single-image runs.
+        show_preview = preview is not None and index == 1
         if sr_dir is not None or show_preview:
             sr_image = to_image(prediction)
             if sr_dir is not None:
                 sr_image.save(sr_dir / f"{pair[0]}.png")
             if show_preview:
-                save_preview(preview, [("Bicubic", reference), ("Model", sr_image), ("HR", hr)])
+                preview_images = [("Bicubic", reference), ("Model", sr_image), ("HR", hr)]
+    if preview_images is not None:
+        save_preview(preview, preview_images)
     return {k: float(np.mean([row[k] for row in rows])) for k in rows[0] if k != "id"}, rows
 
 

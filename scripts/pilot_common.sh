@@ -26,12 +26,12 @@ run_gan() {
   if [[ -z $checkpoint ]]; then
     local pretrain_dir="$run_root/$name-pretrain" i arg
     local -a args=("${pretrain_args[@]}" --out "$pretrain_dir" --steps "${PRETRAIN_STEPS:-$pretrain_steps}")
-    # Forward runtime and data options to pretraining. Loss and LR overrides apply to fine-tuning.
+    # Share the content loss, runtime and data options. Weight and LR overrides apply to fine-tuning.
     for ((i = 1; i <= $#; i++)); do
       arg=${!i}
       case "${arg%%=*}" in
         --help|-h|--lpips|--no-lpips|--data-parallel) args+=("$arg") ;;
-        --arch|--dataset|--div2k-subset|--data|--device|--workers|--batch-size|--seed|--val-every|--val-images|--val-crop-lr|--save-every|--log-every|--wandb-mode|--project|--entity)
+        --arch|--content-loss|--dataset|--div2k-subset|--data|--device|--workers|--batch-size|--seed|--val-every|--val-images|--val-crop-lr|--save-every|--log-every|--wandb-mode|--project|--entity)
           args+=("$arg")
           if [[ $arg != *=* ]] && ((i < $#)); then
             i=$((i + 1))

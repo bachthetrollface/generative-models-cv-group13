@@ -79,8 +79,10 @@ Running `bash scripts/run_msrgan.sh` by itself first trains an MSRResNet in `run
 
 | Stage | Generator loss on RGB images at the [0, 1] intensity scale | Learning rate | Default updates |
 |---|---|---|---:|
-| MSRResNet | Pixel L1 | Adam at 2e-4, four 250,000-update cosine cycles with minimum 1e-7 | 1,000,000 |
-| MSRGAN | 0.01 × pixel L1 + 1 × VGG19 feature L1 at conv5_4 before ReLU + 0.005 × vanilla GAN loss | Both Adam optimizers start at 1e-4 and halve the rate after 50k, 100k, 200k and 300k updates | 400,000 |
+| MSRResNet | Pixel MSE | Adam at 2e-4, four 250,000-update cosine cycles with minimum 1e-7 | 1,000,000 |
+| MSRGAN | 0.01 × pixel MSE + 1 × VGG19 feature MSE at conv5_4 before ReLU + 0.005 × vanilla GAN loss | Both Adam optimizers start at 1e-4 and halve the rate after 50k, 100k, 200k and 300k updates | 400,000 |
+
+`--content-loss l2` (the default) uses mean squared error for both pixel and VGG feature losses. Pass `--content-loss l1` to either launcher for BasicSR’s mean absolute error. For example, `bash scripts/run_msrgan.sh --content-loss l1` selects L1 for both automatic pretraining and GAN fine-tuning.
 
 Both stages use Adam betas (0.9, 0.99), generator EMA decay 0.999, and aligned 32×32 LR / 128×128 HR crops with random flips and transpositions. The generator has 16 residual blocks without batch normalization and adds a learned residual to bilinearly upsampled input. MSRGAN uses a VGG-style discriminator and updates the generator and discriminator once per batch. These settings follow BasicSR's published ×4 configurations. [MSRResNet configuration](https://github.com/XPixelGroup/BasicSR/blob/master/options/train/SRResNet_SRGAN/train_MSRResNet_x4.yml) · [MSRGAN configuration](https://github.com/XPixelGroup/BasicSR/blob/master/options/train/SRResNet_SRGAN/train_MSRGAN_x4.yml)
 
@@ -110,11 +112,13 @@ Both stages use up to 16 distinct training pairs per batch, random 24×24 LR / 9
 
 LR inputs use [0, 1]. Each VGG feature tensor is divided by 12.75 before MSE. VGG receives RGB standardized for the torchvision ImageNet weights. The GAN alternates one discriminator and one generator update. We compute binary cross-entropy in logit space. Implementation choices include PyTorch initialization, per-channel PReLU, Adam β₂ = 0.999, mean loss reduction across batch and channels, and frozen discriminator running statistics during the generator update. The pilot ends before the paper's GAN learning-rate drop. [Losses and training details](https://arxiv.org/html/1609.04802v5#S2.SS2)
 
-The pilot uses the SRGAN-MSE variant from section 3.4 of the paper. For a later SRGAN-VGG54 comparison, reuse the same generator checkpoint with `RUN_ROOT=runs/gan-vgg54 GENERATOR=runs/t4-pilot/srgan-pretrain/latest.pt bash scripts/pilot_srgan.sh --pixel-weight 0 --vgg-weight 1`. The trainer also supports `--vgg-layer vgg22|vgg54` and `--adv-weight`. A zero weight disables that component. Calling the trainer directly without a duration uses the full schedule for the selected stage. [Paper loss variants](https://arxiv.org/html/1609.04802v5#S3.SS4)
+The pilot uses the SRGAN-MSE variant from section 3.4 of the paper. For a later SRGAN-VGG54 comparison, reuse the same generator checkpoint with `RUN_ROOT=runs/gan-vgg54 GENERATOR=runs/t4-pilot/srgan-pretrain/latest.pt bash scripts/pilot_srgan.sh --pixel-weight 0 --vgg-weight 1`. For `--vgg-layer`, choose `conv2_2` or `conv5_4` for features before ReLU, or `vgg22` or `vgg54` for the corresponding features after ReLU. Use `--adv-weight` to set the adversarial loss weight. A zero weight disables that component. Calling the trainer directly without a duration uses the full schedule for the selected stage. [Paper loss variants](https://arxiv.org/html/1609.04802v5#S3.SS4)
 
 ## Metrics, images, and checkpoints
 
 Under `runs/t4-pilot/`, the independent experiments write to `srresnet/` and `srgan/`. SRGAN saves its pretrained generator weights in `srgan-pretrain/`. Read `metrics.jsonl` for step, learning rate, epoch progress, individual active losses, and discriminator real/fake scores. SRResNet and SRGAN both validate every 50 updates. Both also validate at the final update. Set `VAL_EVERY` to override the interval. Validation logs bicubic and model PSNR/SSIM on BT.601 luminance after shaving four HR pixels per edge. SSIM uses an 11×11 Gaussian window. Each validation pass covers the full active holdout by default (778 HR images for DF2K + OST or 50 for DIV2K alone). The wild track evaluates all four LR variants for each held-out HR image. Validation uses centered 256×256 HR crops and saves a comparison under `previews/`. Pass `--val-crop-lr 0` for full-size images. For a quicker check, pass `--val-images 8` or set `VAL_IMAGES=8` on a launcher. Validation and full-image evaluation report LPIPS-Alex v0.1 for both bicubic and model outputs by default. The metric downloads its pretrained backbone on first use. Pass `--no-lpips` to disable it.
+
+Each combined preview has a matching folder containing the unlabeled center crops `bicubic.png`, `model.png`, and `hr.png`. For example, `previews/step-0000500.png` has its crops in `previews/step-0000500/`, and each evaluation dataset's `preview.png` has its crops in `preview/`.
 
 The T4 scripts default to online W&B logging, including images and versioned checkpoint artifacts. Set `WANDB_PROJECT` and optionally `WANDB_ENTITY` before starting. On an offline machine, set `WANDB_MODE=offline` and skip login. To upload an offline run later, use `wandb sync <offline-run-directory>` on the directory printed by W&B and keep the local artifact staging directory until sync completes. Use `WANDB_MODE=disabled` for local checkpoints, images, and JSONL only.
 
@@ -151,7 +155,7 @@ For the official bicubic ×4 DIV2K pairs, first run `bash scripts/download_div2k
 
 Run `bash scripts/download_urban100.sh` to fetch the 100 Urban100 HR and bicubic ×4 LR pairs. It uses `DATA_ROOT` (default `data`) and extracts the images into `Urban100_HR/` and `Urban100_LR_x4/`, ready for the command below. [Urban100 archives](https://huggingface.co/datasets/eugenesiow/Urban100/tree/57309de03db02ac12ee09ad6127e7b815c211328/data)
 
-Pass one or more names to `--test-sets` to evaluate a checkpoint across datasets in a single command. Named datasets are read from `--data` (default `data`). Each set gets its own folder under `--output`, with `sr/` PNG exports, a per-image CSV, mean scores, and a comparison preview. Each PNG is four times the LR width and height and uses the HR image ID as its filename.
+Pass one or more names to `--test-sets` to evaluate a checkpoint across datasets in a single command. Named datasets are read from `--data` (default `data`). Each set gets its own folder under `--output`, with `sr/` PNG exports, a per-image CSV, mean scores, and a comparison preview. Each PNG in `sr/` is four times the LR width and height and uses the HR image ID as its filename.
 
 ```bash
 python evaluate.py --checkpoint runs/t4-pilot/srgan/latest.pt \
