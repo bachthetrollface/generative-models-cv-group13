@@ -37,7 +37,8 @@ class MSRTests(unittest.TestCase):
 
     def test_launchers_use_full_recipes_and_matching_pretraining(self):
         standalone, = self.launcher_args("msrresnet")
-        pretrain, gan = self.launcher_args("msrgan", "--div2k-subset=unknown", "--no-lpips")
+        pretrain, gan = self.launcher_args("msrgan", "--div2k-subset=unknown", "--no-lpips",
+                                           "--skip-interpolation=bicubic")
         for args in (standalone, pretrain, gan):
             self.assertEqual((args.arch, args.adam_beta2, args.ema_decay), ("msrresnet", 0.99, 0.999))
             self.assertEqual(args.content_loss, "l2")
@@ -51,6 +52,7 @@ class MSRTests(unittest.TestCase):
                          (0.01, 1, 0.005, "conv5_4"))
         for args in (pretrain, gan):
             self.assertEqual(args.div2k_subset, "unknown")
+            self.assertEqual(args.skip_interpolation, "bicubic")
             self.assertFalse(args.lpips)
         self.assertNotEqual(standalone.out, pretrain.out)
         self.assertEqual(Path(gan.init_generator), pretrain.out / "latest.pt")
@@ -131,8 +133,19 @@ class MSRTests(unittest.TestCase):
                 self.assertAlmostEqual(logs[f"pixel_{metric}"], 0.5 ** power)
                 self.assertAlmostEqual(logs[f"vgg_{metric}"], (0.5 / vgg.std).pow(power).mean().item(), places=5)
 
+    @torch.no_grad()
+    def test_generator_adds_residual_to_selected_skip(self):
+        lr = torch.zeros(1, 3, 5, 7)
+        lr[:, :, :, 3:] = 1
+        for mode, model in [("bilinear", MSRResNet()), ("bicubic", MSRResNet(skip_interpolation="bicubic"))]:
+            with self.subTest(mode=mode):
+                model.conv_last.weight.zero_()
+                model.conv_last.bias.copy_(torch.tensor([0.1, 0.0, -0.1]))
+                base = nn.functional.interpolate(lr, scale_factor=4, mode=mode, align_corners=False)
+                torch.testing.assert_close(model(lr), base + model.conv_last.bias.view(1, 3, 1, 1))
+
     def test_checkpoint_evaluation_uses_averaged_rgb_generator(self):
-        model = MSRResNet()
+        model = MSRResNet(skip_interpolation="bicubic")
         self.assertEqual(len(model.body), 16)
         self.assertFalse(any(isinstance(layer, nn.BatchNorm2d) for layer in model.modules()))
         average = copy.deepcopy(model)
@@ -144,17 +157,29 @@ class MSRTests(unittest.TestCase):
             hr, lr = root / "Urban100_HR", root / "Urban100_LR_x4"
             hr.mkdir()
             lr.mkdir()
-            for folder, size in [(hr, (20, 28)), (lr, (5, 7))]:
-                Image.new("RGB", size, (30, 120, 240)).save(folder / "img_001.png")
+            pixels = np.full((7, 5, 3), (30, 120, 240), dtype=np.uint8)
+            pixels[:, 2:] = (150, 180, 60)
+            Image.fromarray(pixels).save(lr / "img_001.png")
+            Image.fromarray(pixels.repeat(4, axis=0).repeat(4, axis=1)).save(hr / "img_001.png")
             save_checkpoint(root, model, None, stage="msrgan", step=1, arch="msrresnet", ema=average)
             output = root / "scores"
             argv = ["evaluate.py", "--data", tmp, "--test-sets", "urban100", "--no-lpips", "--device", "cpu",
                     "--checkpoint", str(root / "latest.pt"), "--output", str(output)]
-            with patch("sys.argv", argv), patch("builtins.print"):
-                evaluate_main()
-            with Image.open(output / "urban100/sr/img_001.png") as image:
-                self.assertEqual(image.size, (20, 28))
-                self.assertEqual(image.getpixel((0, 0)), (81, 120, 189))
+            def check_output(mode, *flags):
+                with patch("sys.argv", [*argv, *flags]), patch("builtins.print"):
+                    evaluate_main()
+                inputs = torch.from_numpy(pixels).permute(2, 0, 1)[None].float() / 255
+                base = nn.functional.interpolate(inputs, scale_factor=4, mode=mode, align_corners=False)
+                expected = (base[0] + average.conv_last.bias.detach().view(3, 1, 1)).clamp(0, 1)
+                with Image.open(output / "urban100/sr/img_001.png") as image:
+                    np.testing.assert_array_equal(np.asarray(image), expected.mul(255).round().byte().permute(1, 2, 0).numpy())
+
+            check_output("bicubic")
+            check_output("bilinear", "--skip-interpolation", "bilinear")
+            checkpoint = torch.load(root / "latest.pt", weights_only=True)
+            self.assertEqual(checkpoint.pop("skip_interpolation"), "bicubic")
+            torch.save(checkpoint, root / "latest.pt")
+            check_output("bilinear")
 
     def test_gan_rejects_original_generator_before_loading_perceptual_weights(self):
         with tempfile.TemporaryDirectory() as tmp:

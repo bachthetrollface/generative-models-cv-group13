@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 from torch.nn import functional as F
 
 from div2k import DIV2K_SUBSETS, div2k_pairs, image_pairs, kaggle_hr_pairs, read_pair, rgb_tensor, urban100_pairs
-from models import make_generator
+from models import MSRResNet, make_generator
 
 
 def device_for(name):
@@ -121,11 +121,12 @@ def evaluate(generator, pairs, device, crop_lr=0, preview=None, perceptual=None,
 KAGGLE_TEST_SETS = {"kaggle-div2k": "test/DIV2K_valid", "ost300": "test/OutdoorSceneTest300"}
 
 
-def evaluate_checkpoint(checkpoint_path, jobs, device_name, lpips):
+def evaluate_checkpoint(checkpoint_path, jobs, device_name, lpips, *, skip_interpolation=None):
     device = device_for(device_name)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     arch = checkpoint.get("arch", "srresnet")
-    generator = make_generator(arch).to(device)
+    skip_interpolation = skip_interpolation or checkpoint.get("skip_interpolation")
+    generator = make_generator(arch, skip_interpolation=skip_interpolation).to(device)
     generator.load_state_dict(checkpoint.get("generator_ema", checkpoint["generator"]))
     perceptual = make_lpips(device) if lpips else None
     for name, pairs, output in jobs:
@@ -150,6 +151,8 @@ def main():
     p.add_argument("--hr", type=Path, help="HR directory for a custom test set")
     p.add_argument("--lr", type=Path, help="LR directory for a custom test set")
     p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--skip-interpolation", choices=MSRResNet.skip_modes,
+                   help="Override the MSR checkpoint's skip mode (older checkpoints default to bilinear)")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", default="auto")
     p.add_argument("--lpips", action=argparse.BooleanOptionalAction, default=True)
@@ -176,7 +179,7 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
 
-    evaluate_checkpoint(args.checkpoint, jobs, args.device, args.lpips)
+    evaluate_checkpoint(args.checkpoint, jobs, args.device, args.lpips, skip_interpolation=args.skip_interpolation)
 
 
 if __name__ == "__main__":

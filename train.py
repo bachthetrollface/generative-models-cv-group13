@@ -16,7 +16,7 @@ import wandb
 
 from div2k import DIV2K_SUBSETS, BatchSchedule, TrainPatches, kaggle_hr_pairs, training_split, urban100_pairs
 from evaluate import KAGGLE_TEST_SETS, device_for, evaluate, evaluate_checkpoint, make_lpips
-from models import Discriminator, VGGContent, VGGStyleDiscriminator, make_generator
+from models import Discriminator, MSRResNet, VGGContent, VGGStyleDiscriminator, make_generator
 
 
 CONTENT_LOSSES = {"l1": F.l1_loss, "l2": F.mse_loss}
@@ -27,6 +27,8 @@ def arguments():
     p.add_argument("--stage", choices=["srresnet", "srgan"], required=True)
     p.add_argument("--arch", choices=["srresnet", "msrresnet"], default="srresnet",
                    help="Generator family. The run_msr*.sh scripts supply the BasicSR optimization settings.")
+    p.add_argument("--skip-interpolation", choices=MSRResNet.skip_modes,
+                   help="Override the MSR ×4 skip mode. Uses the checkpoint setting when available, otherwise bilinear.")
     p.add_argument("--data", type=Path, default=Path("data"))
     p.add_argument("--dataset", choices=["df2k-ost", "div2k"],
                    help="Training data source (default: df2k-ost for bicubic, div2k for other tracks)")
@@ -71,6 +73,8 @@ def arguments():
     p.add_argument("--project", default=os.getenv("WANDB_PROJECT", "div2k-sr-group13"))
     p.add_argument("--entity", default=os.getenv("WANDB_ENTITY"))
     args = p.parse_args()
+    if args.skip_interpolation is not None and args.arch != "msrresnet":
+        p.error("--skip-interpolation requires --arch msrresnet.")
     if args.dataset is None:
         args.dataset = "df2k-ost" if args.div2k_subset == "bicubic" else "div2k"
     if args.dataset == "df2k-ost" and args.div2k_subset != "bicubic":
@@ -174,6 +178,7 @@ def save_checkpoint(out, generator, run, *, stage, step, arch="srresnet", ema=No
     checkpoint = {"generator": generator.state_dict()}
     if arch != "srresnet":
         checkpoint["arch"] = arch
+        checkpoint["skip_interpolation"] = generator.skip_interpolation
     if ema is not None:
         checkpoint["generator_ema"] = ema.state_dict()
     torch.save(checkpoint, temporary)
@@ -215,13 +220,16 @@ def train(args):
     if args.data_parallel and (gpu_count < 2 or args.batch_size < gpu_count):
         raise ValueError("--data-parallel needs at least two visible CUDA GPUs and at least one sample per GPU.")
     torch.manual_seed(args.seed)
-    generator = make_generator(args.arch).to(device)
-    ema = copy.deepcopy(generator).eval().requires_grad_(False) if args.ema_decay else None
+    checkpoint = {}
     if args.init_generator:
         checkpoint = load_checkpoint(args.init_generator, args.out)
         source_arch = checkpoint.get("arch", "srresnet")
         if source_arch != args.arch:
             raise ValueError(f"Generator checkpoint uses {source_arch}, but --arch is {args.arch}.")
+    skip_interpolation = args.skip_interpolation or checkpoint.get("skip_interpolation")
+    generator = make_generator(args.arch, skip_interpolation=skip_interpolation).to(device)
+    ema = copy.deepcopy(generator).eval().requires_grad_(False) if args.ema_decay else None
+    if args.init_generator:
         generator.load_state_dict(checkpoint["generator"])
         if ema is not None:
             ema.load_state_dict(checkpoint.get("generator_ema", checkpoint["generator"]))
@@ -247,6 +255,8 @@ def train(args):
                         pin_memory=device.type == "cuda", generator=torch.Generator().manual_seed(args.seed))
     (args.out / "split.json").write_text(json.dumps(split, indent=2))
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    if msr:
+        config["skip_interpolation"] = generator.skip_interpolation
     config.update(total_steps=stop, steps_per_epoch=steps_per_epoch, device_used=str(device))
     if device.type == "cuda":
         config["training_gpu_count"] = gpu_count if args.data_parallel else 1

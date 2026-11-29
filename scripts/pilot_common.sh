@@ -31,7 +31,7 @@ run_gan() {
       arg=${!i}
       case "${arg%%=*}" in
         --help|-h|--lpips|--no-lpips|--data-parallel) args+=("$arg") ;;
-        --arch|--content-loss|--dataset|--div2k-subset|--data|--device|--workers|--batch-size|--seed|--val-every|--val-images|--val-crop-lr|--save-every|--log-every|--wandb-mode|--project|--entity)
+        --arch|--skip-interpolation|--content-loss|--dataset|--div2k-subset|--data|--device|--workers|--batch-size|--seed|--val-every|--val-images|--val-crop-lr|--save-every|--log-every|--wandb-mode|--project|--entity)
           args+=("$arg")
           if [[ $arg != *=* ]] && ((i < $#)); then
             i=$((i + 1))

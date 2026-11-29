@@ -47,9 +47,14 @@ class ResidualBlockNoBN(nn.Module):
 
 
 class MSRResNet(nn.Module):
-    """BasicSR's ×4 generator, operating on RGB in the [0, 1] intensity scale."""
-    def __init__(self):
+    """BasicSR-style ×4 generator, taking RGB input in [0, 1]."""
+    skip_modes = ("bilinear", "bicubic")
+
+    def __init__(self, *, skip_interpolation="bilinear"):
         super().__init__()
+        if skip_interpolation not in self.skip_modes:
+            raise ValueError(f"Unsupported MSR skip interpolation: {skip_interpolation!r}")
+        self.skip_interpolation = skip_interpolation
         self.conv_first = nn.Conv2d(3, 64, 3, padding=1)
         self.body = nn.Sequential(*(ResidualBlockNoBN() for _ in range(16)))
         self.upconv1 = nn.Conv2d(64, 256, 3, padding=1)
@@ -68,10 +73,14 @@ class MSRResNet(nn.Module):
         for conv in (self.upconv1, self.upconv2):
             features = F.leaky_relu(F.pixel_shuffle(conv(features), 2), 0.1)
         residual = self.conv_last(F.leaky_relu(self.conv_hr(features), 0.1))
-        return F.interpolate(lr, scale_factor=4, mode="bilinear", align_corners=False) + residual
+        return F.interpolate(lr, scale_factor=4, mode=self.skip_interpolation, align_corners=False) + residual
 
 
-def make_generator(arch):
+def make_generator(arch, *, skip_interpolation=None):
+    if skip_interpolation is not None:
+        if arch != "msrresnet":
+            raise ValueError("--skip-interpolation requires the msrresnet architecture.")
+        return MSRResNet(skip_interpolation=skip_interpolation)
     return {"srresnet": SRResNet, "msrresnet": MSRResNet}[arch]()
 
 
