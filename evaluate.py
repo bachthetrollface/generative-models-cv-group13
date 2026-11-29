@@ -106,7 +106,7 @@ def evaluate(generator, pairs, device, crop_lr=0, preview=None, perceptual=None,
                 row[f"{name}_lpips"] = perceptual(scaled(rgb), scaled(target)).item()
         rows.append(row)
         # Prefer the second sample, with the first as a fallback for single-image runs.
-        show_preview = preview is not None and index == 1
+        show_preview = preview is not None and index < 2
         if sr_dir is not None or show_preview:
             sr_image = to_image(prediction)
             if sr_dir is not None:
