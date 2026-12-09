@@ -173,21 +173,37 @@ class TrainPatches(Dataset):
 
 class BatchSchedule:
     """Deterministic batches and crop seeds indexed by update."""
-    def __init__(self, size, batch_size, seed, start, stop):
+    def __init__(self, size, batch_size, seed, start, stop, *, rank=0, world_size=1):
         self.size, self.batch_size, self.seed = size, batch_size, seed
         self.start, self.stop = start, stop
+        self.rank, self.world_size = rank, world_size
+        self.steps_per_epoch = math.ceil(size / batch_size)
+
+    def shard(self, size):
+        count, extra = divmod(size, self.world_size)
+        start = self.rank * count + min(self.rank, extra)
+        return slice(start, start + count + (self.rank < extra))
+
+    def loss_scale(self, step):
+        offset = (step % self.steps_per_epoch) * self.batch_size
+        size = min(self.size - offset, self.batch_size)
+        shard = self.shard(size)
+        # DDP averages rank gradients. Weight ranks by their real sample counts.
+        return self.world_size * (shard.stop - shard.start) / size
 
     def __iter__(self):
-        per_epoch = math.ceil(self.size / self.batch_size)
         current_epoch = None
         for step in range(self.start, self.stop):
-            epoch, batch = divmod(step, per_epoch)
+            epoch, batch = divmod(step, self.steps_per_epoch)
             if epoch != current_epoch:
                 indices = list(range(self.size))
                 random.Random(f"{self.seed}/{epoch}").shuffle(indices)
                 current_epoch = epoch
             offset = batch * self.batch_size
-            yield [(i, f"{self.seed}/{epoch}/{i}") for i in indices[offset:offset + self.batch_size]]
+            batch_indices = indices[offset:offset + self.batch_size]
+            # Empty ranks still participate in backward with zero loss weight.
+            local_indices = batch_indices[self.shard(len(batch_indices))] or batch_indices[:1]
+            yield [(i, f"{self.seed}/{epoch}/{i}") for i in local_indices]
 
     def __len__(self):
         return self.stop - self.start

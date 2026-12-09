@@ -1,16 +1,20 @@
 """Train ×4 SRResNet and MSRResNet generators on DF2K + OST or paired DIV2K images."""
 import argparse
+from contextlib import nullcontext
 import copy
 import fcntl
 import json
 import math
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 import uuid
 
 import torch
+from torch import distributed as dist
 from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 import wandb
 
@@ -60,7 +64,7 @@ def arguments():
                    help="VGG19 features before ReLU (conv2_2, conv5_4) or after ReLU (vgg22, vgg54)")
     p.add_argument("--adv-weight", type=float, help="Adversarial weight, default 0 for SRResNet and 0.001 for SRGAN")
     p.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="auto")
-    p.add_argument("--data-parallel", action="store_true", help="Split training batches across visible CUDA GPUs on one machine")
+    p.add_argument("--data-parallel", action="store_true", help="Use one DDP process per visible CUDA GPU")
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--save-every", type=int, default=250)
     p.add_argument("--val-every", type=int, default=50)
@@ -104,12 +108,17 @@ def arguments():
     return args
 
 
-def load_checkpoint(source, out):
+def checkpoint_path(source, out):
+    source = os.fspath(source)
     if source.startswith("wandb://"):
         artifact = wandb.Api().artifact(source.removeprefix("wandb://"), type="model")
         folder = artifact.download(root=str(out / "downloads" / artifact.id))
-        source = Path(folder) / "training.pt"
-    return torch.load(source, weights_only=True, map_location="cpu")
+        source = str(Path(folder) / "training.pt")
+    return source
+
+
+def load_checkpoint(source, out):
+    return torch.load(checkpoint_path(source, out), weights_only=True, map_location="cpu")
 
 
 def optimizer(model, lr, beta1=0.9, beta2=0.999):
@@ -126,26 +135,44 @@ def learning_rate(initial, drop_step, completed_steps, *, milestones=None, gamma
     return initial * gamma ** sum(step <= completed_steps for step in drops)
 
 
-def update_discriminator(discriminator, opt_d, target, prediction):
+class DiscriminatorForward(torch.nn.Module):
+    def __init__(self, discriminator):
+        super().__init__()
+        self.discriminator = discriminator
+
+    def forward(self, image, fake=None):
+        logits = self.discriminator(image)
+        if fake is None:
+            return logits
+        return logits, self.discriminator(fake)
+
+
+def update_discriminator(discriminator, opt_d, target, prediction, *, parallel_discriminator=None, loss_scale=1.0):
     discriminator.train().requires_grad_(True)
     opt_d.zero_grad(set_to_none=True)
-    real_logits = discriminator(target)
-    fake_logits = discriminator(prediction.detach())
+    if parallel_discriminator is None:
+        real_logits = discriminator(target)
+        fake_logits = discriminator(prediction.detach())
+    else:
+        # One DDP buffer broadcast for two separate BatchNorm passes.
+        real_logits, fake_logits = parallel_discriminator(target, prediction.detach())
     d_loss = F.softplus(-real_logits).mean() + F.softplus(fake_logits).mean()
-    d_loss.backward()
+    (d_loss * loss_scale).backward()
     opt_d.step()
     return dict(d_loss=d_loss.item(), d_real=real_logits.detach().sigmoid().mean().item(),
                 d_fake=fake_logits.detach().sigmoid().mean().item())
 
 
-def update_batch(generator, discriminator, vgg, opt_g, opt_d, lr_image, target, args, *, msr=False):
+def update_batch(generator, discriminator, vgg, opt_g, opt_d, lr_image, target, args, *, msr=False,
+                 parallel_discriminator=None, loss_scale=1.0):
     generator.train()
     opt_g.zero_grad(set_to_none=True)
     prediction = generator(lr_image)
     logs = {}
     if discriminator is not None:
         if not msr:
-            logs.update(update_discriminator(discriminator, opt_d, target, prediction))
+            logs.update(update_discriminator(discriminator, opt_d, target, prediction,
+                                             parallel_discriminator=parallel_discriminator, loss_scale=loss_scale))
         # BasicSR updates G first with D's batch statistics active.
         discriminator.train(msr).requires_grad_(False)
     loss = prediction.new_zeros(())
@@ -159,15 +186,22 @@ def update_batch(generator, discriminator, vgg, opt_g, opt_d, lr_image, target, 
         loss = loss + args.vgg_weight * feature
         logs[f"vgg_{metric}"] = feature.item()
     if discriminator is not None:
-        adversarial = F.softplus(-discriminator(prediction)).mean()
+        if parallel_discriminator is None:
+            logits = discriminator(prediction)
+        else:
+            # Sync running statistics before judging G without reducing D gradients.
+            with parallel_discriminator.no_sync():
+                logits = parallel_discriminator(prediction)
+        adversarial = F.softplus(-logits).mean()
         loss = loss + args.adv_weight * adversarial
         logs["adversarial"] = adversarial.item()
     if not torch.isfinite(loss):
         raise FloatingPointError("Non-finite generator loss")
-    loss.backward()
+    (loss * loss_scale).backward()
     opt_g.step()
     if msr and discriminator is not None:
-        logs.update(update_discriminator(discriminator, opt_d, target, prediction))
+        logs.update(update_discriminator(discriminator, opt_d, target, prediction,
+                                         parallel_discriminator=parallel_discriminator, loss_scale=loss_scale))
     logs["g_loss"] = loss.item()
     return logs
 
@@ -191,6 +225,33 @@ def save_checkpoint(out, generator, run, *, stage, step, arch="srresnet", ema=No
 
 
 def train(args):
+    if not args.data_parallel:
+        return train_worker(args)
+
+    device = device_for(args.device)
+    gpu_count = torch.cuda.device_count() if device.type == "cuda" else 0
+    if gpu_count < 2 or args.batch_size < gpu_count:
+        raise ValueError("--data-parallel needs at least two visible CUDA GPUs and at least one sample per GPU.")
+    if not dist.is_nccl_available():
+        raise ValueError("--data-parallel needs a PyTorch build with NCCL support.")
+    with TemporaryDirectory() as directory:
+        rendezvous = str(Path(directory) / "ddp")
+        torch.multiprocessing.spawn(train_distributed, args=(args, gpu_count, rendezvous), nprocs=gpu_count)
+
+
+def train_distributed(rank, args, world_size, rendezvous):
+    torch.cuda.set_device(rank)
+    store = dist.FileStore(rendezvous, world_size)
+    dist.init_process_group("nccl", store=store, rank=rank, world_size=world_size)
+    try:
+        train_worker(args, rank=rank, world_size=world_size)
+    finally:
+        dist.destroy_process_group()
+
+
+def train_worker(args, *, rank=0, world_size=1):
+    primary = rank == 0
+    distributed = world_size > 1
     msr = args.arch == "msrresnet"
     experiment = ("m" + args.stage) if msr else args.stage
     train_pairs, valid_pairs = training_split(args.data, args.div2k_subset, dataset=args.dataset)
@@ -216,19 +277,21 @@ def train(args):
         raise ValueError(f"{history_path} already records a run. Select a fresh output directory.")
 
     device = device_for(args.device)
-    gpu_count = torch.cuda.device_count() if device.type == "cuda" else 0
-    if args.data_parallel and (gpu_count < 2 or args.batch_size < gpu_count):
-        raise ValueError("--data-parallel needs at least two visible CUDA GPUs and at least one sample per GPU.")
     torch.manual_seed(args.seed)
     checkpoint = {}
     if args.init_generator:
-        checkpoint = load_checkpoint(args.init_generator, args.out)
+        source = [args.init_generator]
+        if distributed and args.init_generator.startswith("wandb://"):
+            if primary:
+                source[0] = checkpoint_path(source[0], args.out)
+            dist.broadcast_object_list(source, src=0)
+        checkpoint = load_checkpoint(source[0], args.out)
         source_arch = checkpoint.get("arch", "srresnet")
         if source_arch != args.arch:
             raise ValueError(f"Generator checkpoint uses {source_arch}, but --arch is {args.arch}.")
     skip_interpolation = args.skip_interpolation or checkpoint.get("skip_interpolation")
     generator = make_generator(args.arch, skip_interpolation=skip_interpolation).to(device)
-    ema = copy.deepcopy(generator).eval().requires_grad_(False) if args.ema_decay else None
+    ema = copy.deepcopy(generator).eval().requires_grad_(False) if primary and args.ema_decay else None
     if args.init_generator:
         generator.load_state_dict(checkpoint["generator"])
         if ema is not None:
@@ -238,40 +301,45 @@ def train(args):
     discriminator = discriminator_class().to(device) if args.adv_weight else None
     vgg = (VGGContent(args.vgg_layer, msr=msr, criterion=CONTENT_LOSSES[args.content_loss]).to(device)
            if args.vgg_weight else None)
-    perceptual = make_lpips(device) if args.lpips else None
+    perceptual = make_lpips(device) if primary and args.lpips else None
     opt_g = optimizer(generator, args.lr, args.adam_beta1, args.adam_beta2)
     opt_d = optimizer(discriminator, args.lr, args.adam_beta1, args.adam_beta2) if discriminator is not None else None
 
     # Keep the underlying modules for single-image validation and portable checkpoints.
     training_generator = generator
-    training_discriminator = discriminator
-    if args.data_parallel:
-        training_generator = torch.nn.DataParallel(generator)
+    parallel_discriminator = None
+    if distributed:
+        device_ids = [rank] if device.type == "cuda" else None
+        training_generator = DistributedDataParallel(generator, device_ids=device_ids)
         if discriminator is not None:
-            training_discriminator = torch.nn.DataParallel(discriminator)
+            parallel_discriminator = DistributedDataParallel(DiscriminatorForward(discriminator), device_ids=device_ids)
 
-    schedules = BatchSchedule(len(train_pairs), args.batch_size, args.seed, 0, stop)
-    loader = DataLoader(TrainPatches(train_pairs, msr=msr), batch_sampler=schedules, num_workers=args.workers,
+    schedules = BatchSchedule(len(train_pairs), args.batch_size, args.seed, 0, stop, rank=rank, world_size=world_size)
+    workers, extra = divmod(args.workers, world_size)
+    workers += rank < extra
+    loader = DataLoader(TrainPatches(train_pairs, msr=msr), batch_sampler=schedules, num_workers=workers,
+                        multiprocessing_context="spawn" if distributed and workers else None,
                         pin_memory=device.type == "cuda", generator=torch.Generator().manual_seed(args.seed))
-    (args.out / "split.json").write_text(json.dumps(split, indent=2))
-    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    if msr:
-        config["skip_interpolation"] = generator.skip_interpolation
-    config.update(total_steps=stop, steps_per_epoch=steps_per_epoch, device_used=str(device))
-    if device.type == "cuda":
-        config["training_gpu_count"] = gpu_count if args.data_parallel else 1
-        config["gpu_name"] = torch.cuda.get_device_name(device)
-        torch.cuda.reset_peak_memory_stats(device)
-    (args.out / "config-from-step-0.json").write_text(json.dumps(config, indent=2))
     run = None
-    if args.wandb_mode != "disabled":
-        run = wandb.init(project=args.project, entity=args.entity, name=args.out.name,
-                         id=uuid.uuid4().hex[:12], dir=str(args.out), mode=args.wandb_mode, config=settings)
-        run.config.update(config, allow_val_change=True)
-        run.define_metric("train/step")
-        run.define_metric("*", step_metric="train/step")
-    print(f"{experiment}: {stop} updates on {device}, output {args.out}", flush=True)
-    with history_path.open("a", buffering=1) as history:
+    if primary:
+        (args.out / "split.json").write_text(json.dumps(split, indent=2))
+        config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+        if msr:
+            config["skip_interpolation"] = generator.skip_interpolation
+        config.update(total_steps=stop, steps_per_epoch=steps_per_epoch, device_used=str(device))
+        if device.type == "cuda":
+            config["training_gpu_count"] = world_size
+            config["gpu_name"] = torch.cuda.get_device_name(device)
+            torch.cuda.reset_peak_memory_stats(device)
+        (args.out / "config-from-step-0.json").write_text(json.dumps(config, indent=2))
+        if args.wandb_mode != "disabled":
+            run = wandb.init(project=args.project, entity=args.entity, name=args.out.name,
+                             id=uuid.uuid4().hex[:12], dir=str(args.out), mode=args.wandb_mode, config=settings)
+            run.config.update(config, allow_val_change=True)
+            run.define_metric("train/step")
+            run.define_metric("*", step_metric="train/step")
+        print(f"{experiment}: {stop} updates on {device}, output {args.out}", flush=True)
+    with (history_path.open("a", buffering=1) if primary else nullcontext()) as history:
         for step, (lr_image, target) in enumerate(loader, 1):
             batch_start = time.perf_counter()
             rate = learning_rate(args.lr, args.lr_drop_step, step - 1, milestones=args.lr_milestones,
@@ -280,8 +348,19 @@ def train(args):
                 if opt:
                     for group in opt.param_groups:
                         group["lr"] = rate
-            losses = update_batch(training_generator, training_discriminator, vgg, opt_g, opt_d,
-                                  lr_image.to(device), target.to(device), args, msr=msr)
+            loss_scale = schedules.loss_scale(step - 1)
+            losses = update_batch(training_generator, discriminator, vgg, opt_g, opt_d,
+                                  lr_image.to(device), target.to(device), args, msr=msr,
+                                  parallel_discriminator=parallel_discriminator, loss_scale=loss_scale)
+            log_training = step % args.log_every == 0 or step in (1, stop)
+            if distributed and log_training:
+                combined = torch.tensor(list(losses.values()), dtype=torch.float64, device=device)
+                combined.mul_(loss_scale / world_size)
+                dist.reduce(combined, dst=0)
+                if primary:
+                    losses = dict(zip(losses, combined.tolist()))
+            if not primary:
+                continue
             if ema is not None:
                 with torch.no_grad():
                     for average, current in zip(ema.parameters(), generator.parameters()):
@@ -289,7 +368,7 @@ def train(args):
                     for average, current in zip(ema.buffers(), generator.buffers()):
                         average.copy_(current)
             values = {"train/step": step}
-            if step % args.log_every == 0 or step in (1, stop):
+            if log_training:
                 values.update({f"train/{k}": v for k, v in losses.items()})
                 values.update({"train/lr": rate, "train/epoch": step / steps_per_epoch})
                 values["train/update_seconds"] = time.perf_counter() - batch_start

@@ -83,6 +83,19 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(schedule[47:], list(BatchSchedule(750, 16, 5413, 47, 50)))
         self.assertEqual([len(batch) for batch in BatchSchedule(3, 16, 0, 0, 2)], [3, 3])
 
+    def test_ddp_schedule_preserves_global_batches_and_weights(self):
+        global_schedule = list(BatchSchedule(9, 4, 7, 0, 4))
+        ranks = [BatchSchedule(9, 4, 7, 0, 4, rank=rank, world_size=2) for rank in range(2)]
+        for step, batches in enumerate(zip(*ranks)):
+            scales = [rank.loss_scale(step) for rank in ranks]
+            self.assertEqual(sum(scales), 2)
+            self.assertTrue(all(batches))
+            real_samples = [sample for batch, scale in zip(batches, scales) if scale for sample in batch]
+            self.assertEqual(real_samples, global_schedule[step])
+        self.assertEqual([rank.loss_scale(2) for rank in ranks], [2, 0])
+        odd_ranks = [BatchSchedule(7, 4, 7, 0, 2, rank=rank, world_size=2) for rank in range(2)]
+        self.assertEqual([rank.loss_scale(1) for rank in odd_ranks], [4 / 3, 2 / 3])
+
     def test_luminance_metrics_and_border(self):
         target = torch.rand(3, 32, 32)
         altered = target.clone()

@@ -103,7 +103,7 @@ CUDA_VISIBLE_DEVICES=0,1 bash scripts/pilot_srresnet.sh --data-parallel
 CUDA_VISIBLE_DEVICES=0,1 bash scripts/pilot_srgan.sh --data-parallel
 ```
 
-Each command runs one process. The default global batch of 16 splits into eight images per GPU. SRGAN uses both GPUs for its private generator pretraining and adversarial stage. BatchNorm computes statistics per replica, so results can differ from a single-GPU batch of 16. Validation, optional VGG feature loss, W&B logging, and checkpoint writing use the primary GPU or host process. Checkpoint parameter names are compatible with single-GPU evaluation and generator initialization. The logged peak GPU memory is for the primary GPU.
+With `--data-parallel`, PyTorch DistributedDataParallel runs one process per GPU. The default global batch of 16 splits into eight images per GPU, and both GAN launchers use both GPUs for their pretraining and adversarial stages. BatchNorm computes statistics per replica, so results can differ from a single-GPU batch of 16. Validation, W&B logging, and checkpoint writing run on the primary rank. Checkpoint parameter names are compatible with single-GPU evaluation and generator initialization. The logged peak GPU memory is for the primary GPU.
 
 ## What the pilot measures
 
