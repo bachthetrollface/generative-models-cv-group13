@@ -4,3 +4,5 @@ numpy==1.26.4
 Pillow==11.3.0
 wandb==0.19.11
 lpips==0.1.4
+openai==2.13.0
+python-dotenv==1.1.1

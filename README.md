@@ -175,6 +175,49 @@ For custom pairs, pass `--hr` and `--lr` in place of `--test-sets`. Custom LR fi
 
 The realistic tracks can introduce spatial shifts and scaling. Training crops and evaluation scores use the project's nominal ×4 grid. The NTIRE 2018 leaderboard protocol included a translation search. [NTIRE 2018 challenge report](https://openaccess.thecvf.com/content_cvpr_2018_workshops/papers/w13/Timofte_NTIRE_2018_Challenge_CVPR_2018_paper.pdf)
 
+## Rate super-resolution outputs with GPT-6.2 Sol
+
+Use `evaluate_mos.py` for blind photographic quality and `evaluate_mos_reference.py` for fidelity to the original HR photo. Both run five passes with the same 1–5 rubric for their mode. Each rating uses a fresh Responses API request with original image detail and no conversation history. The independent judge sees one image, including HR originals as separate candidates. The reference judge sees HR first and the candidate second, and rates only the candidate. Keep the two scores separate.
+
+Place images under `../results/` next to this repository, or under `results/` inside the repository. The in-repo directory takes precedence if both exist. Use `--results PATH` to choose explicitly. These example paths are relative to the results root.
+
+```text
+hr/kaggle-div2k/0801.png
+bicubic/kaggle-div2k/0801.png
+msrresnet/pixel-only/kaggle-div2k/sr/0801.png
+msrresnet/vgg-only/kaggle-div2k/sr/0801.png
+msrgan/pixel-only/kaggle-div2k/sr/0801.png
+msrgan/vgg-0.9/kaggle-div2k/sr/0801.png
+msrgan/vgg-0.9/ost300/sr/OST_001.png
+msrgan/vgg-0.9/urban100/sr/img_001.png
+```
+
+The optional `test/` before the dataset and `sr/` after it let you copy full evaluation folders. The scripts skip `preview/`, `preview.png`, LR folders and metric files. They also recognize the notebook's `bicubic_outputs/<test-set>/` as the bicubic method. Keep only one copy of each baseline image.
+
+Use matching test-set names and filename stems for HR and SR. For example, place the two corresponding originals above in `hr/ost300/OST_001.png` and `hr/urban100/img_001.png`. Urban100's `img_001_SRF_4_HR.png` also matches `img_001.png`. The reference evaluator checks every pair before calling the API. It trims up to three right/bottom HR pixels when needed to match the project's ×4 grid. Both scripts accept PNG, JPEG and WebP.
+
+Install `requirements.txt` and set `OPENAI_API_KEY` in the environment or in the repository's ignored `.env` file. The environment takes precedence. Preview the number of calls offline first.
+
+```bash
+python evaluate_mos.py --dry-run
+python evaluate_mos_reference.py --dry-run
+```
+
+Run either or both commands to send the images to OpenAI. With all six folders above covering 500 photos each, the independent evaluation requests 15,000 ratings and the reference evaluation requests 12,500. Use `--workers 4` (default) to control concurrency and `--model gpt-6.2-astra` to switch judges.
+
+```bash
+python evaluate_mos.py
+python evaluate_mos_reference.py
+```
+
+Reports go under `runs/mos/independent/` and `runs/mos/reference/`. Rerun the same command to resume. Choose a fresh output parent such as `--output runs/mos-astra` if the model, prompt, input files or shuffle seeds change.
+
+- `protocol.json` records the prompt, settings, order seeds and SHA-256 of each input. Seeds 42–46 control image order only. The Responses API provides no sampling seed. Report these as five repeated judgments from one model. They estimate judge variability and cannot establish agreement between human annotators.
+- `<method>/<test-set>/run-1.csv` through `run-5.csv` record IDs, input paths, scores, request order, timestamps, returned model, response IDs and token counts. Successful ratings are checkpointed individually.
+- `summary-run-1.csv` through `summary-run-5.csv` give each pass its own report. Each row records the mode, judge, run, shuffle seed, method, test set, expected and scored photo counts, and mean rating. Follow `ratings_csv` relative to the report to inspect the individual ratings. Each method's `ALL` row pools its photos across sets. Reports refresh after each pass and on interruption. Rows with missing ratings show counts and a blank mean until the pass resumes and finishes.
+- `<method>/<test-set>/per-image.csv` lists the five scores and their mean per image.
+- `summary.csv` lists each method and test set. Each run column averages all photos in that set. The MOS column averages the five run means. The `ALL` row pools photos across test sets for that method, weighting each photo equally. Incomplete means stay blank. Compare methods on matching image IDs and report these scores as model-predicted MOS.
+
 ## Unit tests
 
 Run `python -m unittest discover -s tests -v` in the pinned environment. Tests use synthetic images and toy networks to check checkpoint contents, loss settings, pairing, metrics, and launcher arguments. They run locally with mocked W&B logging.
