@@ -175,9 +175,9 @@ For custom pairs, pass `--hr` and `--lr` in place of `--test-sets`. Custom LR fi
 
 The realistic tracks can introduce spatial shifts and scaling. Training crops and evaluation scores use the project's nominal ×4 grid. The NTIRE 2018 leaderboard protocol included a translation search. [NTIRE 2018 challenge report](https://openaccess.thecvf.com/content_cvpr_2018_workshops/papers/w13/Timofte_NTIRE_2018_Challenge_CVPR_2018_paper.pdf)
 
-## Rate super-resolution outputs with GPT-6.2 Sol
+## Rate super-resolution outputs with the OpenAI Batch API
 
-Use `evaluate_mos.py` for blind photographic quality and `evaluate_mos_reference.py` for fidelity to the original HR photo. Both run five passes with the same 1–5 rubric for their mode. Each rating uses a fresh Responses API request with original image detail and no conversation history. The independent judge sees one image, including HR originals as separate candidates. The reference judge sees HR first and the candidate second, and rates only the candidate. Keep the two scores separate.
+Use `evaluate_mos.py` for blind photographic quality and `evaluate_mos_reference.py` for fidelity to the original HR photo. Both submit five passes to the [OpenAI Batch API](https://developers.openai.com/api/docs/guides/batch) with a fixed 1–5 rubric for their mode. Each rating is a separate `/v1/responses` request in a JSONL batch, with original image detail and no conversation history. The default judge is `gpt-6.1-terra` with high reasoning effort. Use `--model gpt-6.2-sol` to override it. The independent judge sees one image, including HR originals as separate candidates. The reference judge sees HR first and the candidate second, and rates only the candidate.
 
 Place images under `../results/` next to this repository, or under `results/` inside the repository. The in-repo directory takes precedence if both exist. Use `--results PATH` to choose explicitly. These example paths are relative to the results root.
 
@@ -194,7 +194,15 @@ msrgan/vgg-0.9/urban100/sr/img_001.png
 
 The optional `test/` before the dataset and `sr/` after it let you copy full evaluation folders. The scripts skip `preview/`, `preview.png`, LR folders and metric files. They also recognize the notebook's `bicubic_outputs/<test-set>/` as the bicubic method. Keep only one copy of each baseline image.
 
-Use matching test-set names and filename stems for HR and SR. For example, place the two corresponding originals above in `hr/ost300/OST_001.png` and `hr/urban100/img_001.png`. Urban100's `img_001_SRF_4_HR.png` also matches `img_001.png`. The reference evaluator checks every pair before calling the API. It trims up to three right/bottom HR pixels when needed to match the project's ×4 grid. Both scripts accept PNG, JPEG and WebP.
+Both evaluators accept the original HR folder names below or the test-set names under `hr/`. Use one copy of each original. Reports group scores by test set and retain the actual file paths.
+
+| Original HR path | Matching SR path within a method |
+|---|---|
+| `hr/DIV2K_valid/0801.png` | `kaggle-div2k/sr/0801.png` |
+| `hr/OutdoorSceneTest300/OST_001.png` | `ost300/sr/OST_001.png` |
+| `hr/HIGH x4 URban100/img_001_SRF_4_HR.png` | `urban100/sr/img_001.png` |
+
+The reference evaluator checks every pair before calling the API. It trims up to three right/bottom HR pixels when needed to match the project's ×4 grid. Both scripts accept PNG, JPEG and WebP.
 
 Install `requirements.txt` and set `OPENAI_API_KEY` in the environment or in the repository's ignored `.env` file. The environment takes precedence. Preview the number of calls offline first.
 
@@ -203,18 +211,29 @@ python evaluate_mos.py --dry-run
 python evaluate_mos_reference.py --dry-run
 ```
 
-Run either or both commands to send the images to OpenAI. With all six folders above covering 500 photos each, the independent evaluation requests 15,000 ratings and the reference evaluation requests 12,500. Use `--workers 4` (default) to control concurrency and `--model gpt-6.2-astra` to switch judges.
+Run either command to upload images, submit batches, poll every 60 seconds and write CSVs as results arrive. Each batch has a 24-hour completion window. With two SR variants and 500 HR originals, the defaults produce 15 independent batches (7,500 ratings) and 10 reference batches (5,000 ratings).
 
 ```bash
 python evaluate_mos.py
 python evaluate_mos_reference.py
 ```
 
-Reports go under `runs/mos/independent/` and `runs/mos/reference/`. Rerun the same command to resume. Choose a fresh output parent such as `--output runs/mos-astra` if the model, prompt, input files or shuffle seeds change.
+To close the terminal after submission, use `--submit-only`. Later, use `--collect-only` for one status check and download of finished batches. Both options work with either script.
+
+```bash
+python evaluate_mos.py --submit-only
+python evaluate_mos.py --collect-only
+```
+
+Each evaluation caches uploaded image IDs across passes. Vision uploads expire after seven days. Adjust concurrent image uploads with `--workers` (default 4), requests per batch with `--batch-size` (default 500, maximum 50,000), and polling with `--poll-seconds`. The scripts also split JSONL files at 190 MB.
+
+Reports go under `runs/mos/independent/` and `runs/mos/reference/`. Rerun the original command to resume. Active jobs keep their batch IDs. If a batch expires or returns errors, the scripts keep valid scores and record failures. Rerunning submits only outstanding ratings that have no active job. Keep the output directory between runs. Choose a fresh output parent such as `--output runs/mos-sol` when changing the judge, protocol or images, or switching from older synchronous reports.
 
 - `protocol.json` records the prompt, settings, order seeds and SHA-256 of each input. Seeds 42–46 control image order only. The Responses API provides no sampling seed. Report these as five repeated judgments from one model. They estimate judge variability and cannot establish agreement between human annotators.
-- `<method>/<test-set>/run-1.csv` through `run-5.csv` record IDs, input paths, scores, request order, timestamps, returned model, response IDs and token counts. Successful ratings are checkpointed individually.
-- `summary-run-1.csv` through `summary-run-5.csv` give each pass its own report. Each row records the mode, judge, run, shuffle seed, method, test set, expected and scored photo counts, and mean rating. Follow `ratings_csv` relative to the report to inspect the individual ratings. Each method's `ALL` row pools its photos across sets. Reports refresh after each pass and on interruption. Rows with missing ratings show counts and a blank mean until the pass resumes and finishes.
+- `requests.csv` maps every `custom_id` to the method, test set, source paths, run and shuffled input position. Batch results can arrive in any order.
+- `batches/` holds the upload cache and one JSON record per submission, including file IDs, status, request IDs and failures. Match failed IDs to `requests.csv` to identify affected photos.
+- `<method>/<test-set>/run-1.csv` through `run-5.csv` record image paths, scores, run and position, timestamps, returned model, batch ID, custom ID, API request and response IDs, and token counts.
+- `summary-run-1.csv` through `summary-run-5.csv` give each pass its own report. Each row records the mode, judge, run, shuffle seed, method, test set, expected and scored photo counts, and mean rating. Follow `ratings_csv` relative to the report to inspect the individual ratings. Each method's `ALL` row pools its photos across sets. Reports refresh after each batch is collected. Rows with missing ratings show counts and a blank mean until complete.
 - `<method>/<test-set>/per-image.csv` lists the five scores and their mean per image.
 - `summary.csv` lists each method and test set. Each run column averages all photos in that set. The MOS column averages the five run means. The `ALL` row pools photos across test sets for that method, weighting each photo equally. Incomplete means stay blank. Compare methods on matching image IDs and report these scores as model-predicted MOS.
 

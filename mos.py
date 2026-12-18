@@ -1,15 +1,14 @@
 """Shared image discovery, OpenAI scoring, and resumable MOS reports."""
 import argparse
-import base64
 import csv
 import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import random
 from collections import defaultdict
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,9 +18,16 @@ from dotenv import dotenv_values
 from openai import OpenAI, OpenAIError
 from PIL import Image
 
+import mos_batch
+
 
 ROOT = Path(__file__).resolve().parent
 RUNS = range(1, 6)
+HR_DATASETS = {
+    "div2k_valid": "kaggle-div2k",
+    "outdoorscenetest300": "ost300",
+    "high x4 urban100": "urban100",
+}
 FORMAT = {
     "type": "json_schema", "name": "opinion_score", "strict": True,
     "schema": {
@@ -62,6 +68,7 @@ def discover(root, reference):
         key = path.stem
         if method.lower() == "hr":
             method = "hr"
+            dataset = HR_DATASETS.get(dataset.lower(), dataset)
             key = key.removesuffix("_SRF_4_HR")
         photos = groups[method, dataset]
         if key in photos:
@@ -90,40 +97,58 @@ def discover(root, reference):
     return jobs
 
 
-def image_part(photo, size):
-    data = photo.path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != photo.sha256:
-        raise ValueError(f"Image changed during evaluation: {photo.path}")
-    with Image.open(io.BytesIO(data)) as image:
-        # Match div2k.read_pair's top-left x4 grid when the raw HR has extra edge pixels.
-        if image.size != size:
-            image = image.crop((0, 0, *size))
-        buf = io.BytesIO()
-        image.convert("RGB").save(buf, format="PNG", compress_level=1)
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return {"type": "input_image", "detail": "original", "image_url": f"data:image/png;base64,{encoded}"}
+def request_index(jobs, root, protocol):
+    """Include every planned ID so even failed requests can be traced to an image."""
+    rows = {}
+    for run, seed in zip(RUNS, protocol["order_seeds"]):
+        order = sorted(jobs)
+        random.Random(seed).shuffle(order)
+        for position, job in enumerate(order, 1):
+            method, dataset, key = job
+            photo, hr = jobs[job]
+            digest = hashlib.sha256(json.dumps(job).encode()).hexdigest()[:32]
+            custom_id = f"run-{run}-{digest}"
+            rows[custom_id] = {
+                "custom_id": custom_id, "method": method, "test_set": dataset, "id": key,
+                "run": run, "order_seed": seed, "position": position,
+                "image": str(photo.path.relative_to(root)),
+                "reference": str(hr.path.relative_to(root)) if hr else "",
+            }
+    return rows
 
 
-def rate(client, model, prompt, photo, hr):
-    content = []
-    if hr:
-        content.append(image_part(hr, photo.size))
-    content.append(image_part(photo, photo.size))
-    response = client.responses.create(
-        model=model, instructions=prompt, input=[{"role": "user", "content": content}],
-        reasoning={"effort": "low"}, text={"format": FORMAT}, store=False,
-    )
-    if response.status != "completed" or not response.output_text:
-        raise ValueError(f"Response {response.id} produced no usable rating ({response.status})")
-    answer = json.loads(response.output_text)
+def batch_bodies(pending, images, protocol):
+    for custom_id, (photo, hr) in pending.items():
+        content = []
+        for source in (hr, photo):
+            if source:
+                image = images[mos_batch.image_key(source, photo.size)]
+                content.append({"type": "input_image", "detail": protocol["detail"], "file_id": image["id"]})
+        yield custom_id, {
+            "model": protocol["model"], "instructions": protocol["prompt"],
+            "input": [{"role": "user", "content": content}], "store": False,
+            "reasoning": {"effort": protocol["reasoning"]}, "text": {"format": protocol["format"]},
+        }
+
+
+def parse_rating(item):
+    response = item.get("response") or {}
+    body = response.get("body") or {}
+    if response.get("status_code") != 200 or body.get("status") != "completed":
+        error = item.get("error") or body.get("error") or body.get("status") or "Missing response"
+        raise ValueError(str(error))
+    text = "".join(part["text"] for message in body["output"] if message["type"] == "message"
+                   for part in message["content"] if part["type"] == "output_text")
+    answer = json.loads(text)
     rating = answer.get("rating") if isinstance(answer, dict) else None
     if type(rating) is not int or rating not in range(1, 6):
-        raise ValueError(f"Invalid rating from response {response.id}")
+        raise ValueError(f"Invalid rating from response {body['id']}")
+    usage = body.get("usage") or {}
     return {
-        "rating": rating, "model": response.model, "response_id": response.id,
-        "utc": datetime.now(timezone.utc).isoformat(),
-        "input_tokens": response.usage.input_tokens if response.usage else "",
-        "output_tokens": response.usage.output_tokens if response.usage else "",
+        "rating": rating, "model": body["model"], "response_id": body["id"],
+        "request_id": response.get("request_id", ""),
+        "utc": datetime.fromtimestamp(body["created_at"], timezone.utc).isoformat(),
+        "input_tokens": usage.get("input_tokens", ""), "output_tokens": usage.get("output_tokens", ""),
     }
 
 
@@ -207,49 +232,70 @@ def report(output, jobs, ratings, protocol):
             write_csv(output / f"summary-run-{run}.csv", rows)
 
 
-def score_pass(client, args, prompt, jobs, ratings, run, seed):
-    """Stop submitting on error, then drain and checkpoint the other in-flight requests."""
-    order = sorted(jobs)
-    random.Random(seed).shuffle(order)
-    pending = ((i, (method, dataset, key))
-               for i, (method, dataset, key) in enumerate(order, 1)
-               if key not in ratings[method, dataset, run])
-    active = {}
-    errors = []
-    with ThreadPoolExecutor(args.workers) as pool:
-        while True:
-            while not errors and len(active) < args.workers:
-                task = next(pending, None)
-                if task is None:
-                    break
-                position, job = task
-                future = pool.submit(rate, client, args.model, prompt, *jobs[job])
-                active[future] = (position, job)
-            if not active:
-                break
-            completed, _ = wait(active, return_when=FIRST_COMPLETED)
-            for future in completed:
-                position, job = active.pop(future)
-                photo, hr = jobs[job]
-                try:
-                    result = future.result()
-                except (OpenAIError, OSError, ValueError) as exc:
-                    errors.append(f"Run {run}, {photo.path}: {exc}")
-                    continue
-                yield job, {
-                    "id": job[2], "run": run, "order_seed": seed, "position": position,
-                    "image": str(photo.path.relative_to(args.results)),
-                    "reference": str(hr.path.relative_to(args.results)) if hr else "",
-                    **result,
-                }
-    if errors:
-        raise ValueError("\n".join(errors))
+def save_batch(entry, results, index, ratings, output):
+    failures = {}
+    changed = set()
+    for custom_id in entry["ids"]:
+        row = index[custom_id]
+        method, dataset, run, key = row["method"], row["test_set"], row["run"], row["id"]
+        rows = ratings[method, dataset, run]
+        if key in rows:
+            continue  # Restarted after writing some of this batch's CSVs.
+        if custom_id not in results:
+            failures[custom_id] = f"No result ({entry['status']})"
+            continue
+        try:
+            score = parse_rating(results[custom_id])
+        except (KeyError, TypeError, ValueError) as exc:
+            failures[custom_id] = str(exc)
+            continue
+        rows[key] = {**row, "batch_id": entry["batch_id"], **score}
+        changed.add((method, dataset, run))
+    for group in changed:
+        rows = sorted(ratings[group].values(), key=lambda row: int(row["position"]))
+        write_csv(run_path(output, *group), rows)
+    entry["failures"] = failures
+    print(f"{entry['batch_id']} {entry['status']}: {len(failures)} missing or invalid", flush=True)
+
+
+def run_batches(client, args, jobs, output, ratings, protocol):
+    directory = output / "batches"
+    directory.mkdir(exist_ok=True)
+    index = request_index(jobs, args.results, protocol)
+    write_csv(output / "requests.csv", list(index.values()))
+    active = dict(mos_batch.outstanding(client, directory, args.collect_only))
+    reserved = {key for entry in active.values() for key in entry["ids"]}
+    if not reserved.issubset(index):
+        raise ValueError(f"Batch IDs do not match the evaluation in {output}")
+    pending = {}
+    for custom_id, row in index.items():
+        method, dataset, key = row["method"], row["test_set"], row["id"]
+        if custom_id not in reserved and key not in ratings[method, dataset, row["run"]]:
+            pending[custom_id] = jobs[method, dataset, key]
+    if pending and not args.collect_only:
+        images = mos_batch.upload_images(client, directory, pending.values(), args.workers)
+        bodies = batch_bodies(pending, images, protocol)
+        active.update(mos_batch.submit(client, directory, bodies, args.batch_size))
+    if args.submit_only:
+        print(f"{len(active)} batches submitted or awaiting collection", flush=True)
+        return
+    failed = 0
+    for entry, results in mos_batch.collect(client, active, args.poll_seconds, args.collect_only):
+        save_batch(entry, results, index, ratings, output)
+        failed += len(entry["failures"])
+        report(output, jobs, ratings, protocol)
+    if failed:
+        raise ValueError(f"{failed} ratings missing. See {directory} for errors. "
+                         "Rerun the original command to submit only missing ratings.")
+    if args.collect_only and pending:
+        print(f"{len(pending)} ratings need submission. Rerun without --collect-only.")
 
 
 def evaluate(args, prompt, jobs, output):
     protocol = {
         "mode": args.mode, "model": args.model, "prompt": prompt, "format": FORMAT,
-        "detail": "original", "reasoning": "low", "order_seeds": [args.seed + i - 1 for i in RUNS],
+        "api": "batch", "detail": "original", "reasoning": "high",
+        "order_seeds": [args.seed + i - 1 for i in RUNS],
         "images": {str(photo.path.relative_to(args.results)): photo.sha256
                    for pair in jobs.values() for photo in pair if photo},
     }
@@ -264,45 +310,45 @@ def evaluate(args, prompt, jobs, output):
     print(f"{args.mode}: {len(jobs)} images × {len(RUNS)} runs = {total} ratings. "
           f"{done} saved, {total - done} pending. Output: {output}", flush=True)
     if args.dry_run:
+        print(f"Full evaluation: {math.ceil(total / args.batch_size)} batches of up to "
+              f"{args.batch_size} requests before file-size splitting. Judge: {args.model}.")
         return
     if done == total:
         report(output, jobs, ratings, protocol)
         return
+    if args.collect_only and not manifest.exists():
+        raise ValueError(f"No batch submission found in {output}.")
     key = os.getenv("OPENAI_API_KEY") or dotenv_values(ROOT / ".env").get("OPENAI_API_KEY")
     if not key:
         raise ValueError("Set OPENAI_API_KEY in the environment or the repo's .env file.")
     if not manifest.exists():
-        tmp = manifest.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(protocol, indent=2, ensure_ascii=False))
-        tmp.replace(manifest)
+        mos_batch.save_json(manifest, protocol)
     with OpenAI(api_key=key, timeout=120) as client:
-        for run, seed in zip(RUNS, protocol["order_seeds"]):
-            try:
-                for job, row in score_pass(client, args, prompt, jobs, ratings, run, seed):
-                    method, dataset, image_id = job
-                    rows = ratings[method, dataset, run]
-                    rows[image_id] = row
-                    write_csv(run_path(output, method, dataset, run), list(rows.values()))
-                    done += 1
-                    if done % 25 == 0 or done == total:
-                        print(f"Saved {done}/{total} ratings", flush=True)
-            finally:
-                report(output, jobs, ratings, protocol)
+        run_batches(client, args, jobs, output, ratings, protocol)
 
 
 def main(mode, prompt, argv=None):
     default_root = ROOT / "results"
     if not default_root.is_dir():
         default_root = ROOT.parent / "results"
-    parser = argparse.ArgumentParser(description=f"Five-pass {mode} opinion scoring with OpenAI vision.")
+    parser = argparse.ArgumentParser(description=f"Five-pass {mode} opinion scoring via the OpenAI Batch API.")
     parser.add_argument("--results", type=Path, default=default_root, help="Root of the method folders")
     parser.add_argument("--output", type=Path, default=ROOT / "runs/mos", help="Parent of mode reports")
-    parser.add_argument("--model", default="gpt-6.2-sol")
-    parser.add_argument("--workers", type=int, default=4, help="Maximum concurrent requests")
+    parser.add_argument("--model", default="gpt-6.1-terra")
+    parser.add_argument("--workers", type=int, default=4, help="Maximum concurrent image uploads")
+    parser.add_argument("--batch-size", type=int, default=500, help="Maximum ratings per JSONL batch")
+    parser.add_argument("--poll-seconds", type=int, default=60, help="Delay between batch status checks")
     parser.add_argument("--seed", type=int, default=42, help="First shuffle seed (image order only)")
-    parser.add_argument("--dry-run", action="store_true", help="Check images and count calls offline")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--submit-only", action="store_true", help="Submit pending ratings and exit")
+    action.add_argument("--collect-only", action="store_true", help="Fetch finished batches once without submitting")
+    action.add_argument("--dry-run", action="store_true", help="Check images and count calls offline")
     args = parser.parse_args(argv)
     args.mode = mode
+    if not 1 <= args.batch_size <= mos_batch.MAX_REQUESTS:
+        parser.error(f"--batch-size must be between 1 and {mos_batch.MAX_REQUESTS}")
+    if args.poll_seconds < 1:
+        parser.error("--poll-seconds must be positive")
     if args.workers < 1:
         parser.error("--workers must be positive")
     try:

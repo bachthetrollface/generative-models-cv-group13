@@ -1,5 +1,4 @@
 """Offline checks for the two MOS entry points, including the OpenAI wire format."""
-import base64
 import csv
 import io
 import json
@@ -7,9 +6,11 @@ import os
 import runpy
 import sys
 import tempfile
+import time
 import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
+from email.parser import BytesParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,6 +30,11 @@ class OpinionTests(unittest.TestCase):
         self.scores = Counter()
         self.calls = []
         self.fail_at = None
+        self.files = {}
+        self.batches = {}
+        self.batch_status = "completed"
+        self.expire_at = None
+        self.lose_reply = False
         self.photo("hr/urban100/img_001_SRF_4_HR.png", 100, (19, 17))
         self.photo("msrgan/pixel-only/test/urban100/sr/img_001.png", 10)
         self.photo("msrgan/pixel-only/test/urban100/preview/model.png", 77)
@@ -44,29 +50,78 @@ class OpinionTests(unittest.TestCase):
 
     def respond(self, request):
         self.assertEqual(request.headers["Authorization"], "Bearer mock-key")
-        body = json.loads(request.content)
-        self.assertEqual(body["model"], "gpt-6.2-sol")
+        path = request.url.path
+        if path == "/v1/files":
+            mime = b"Content-Type: " + request.headers["content-type"].encode()
+            parts = BytesParser().parsebytes(mime + b"\r\n\r\n" + request.content).get_payload()
+            data = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+                    for part in parts}
+            file_id = f"file-{len(self.files)}"
+            self.files[file_id] = data["file"]
+            if data["purpose"] == b"vision":
+                self.assertEqual(data["expires_after[seconds]"], b"604800")
+            else:
+                self.assertEqual(data["purpose"], b"batch")
+            return httpx.Response(200, json={"id": file_id, "created_at": int(time.time())})
+        if path.startswith("/v1/files/") and path.endswith("/content"):
+            return httpx.Response(200, content=self.files[path.split("/")[3]])
+        if path == "/v1/batches" and request.method == "GET":
+            return httpx.Response(200, json={"object": "list", "data": list(self.batches.values()),
+                                            "has_more": False})
+        if path.startswith("/v1/batches/"):
+            batch = self.batches[path.split("/")[-1]]
+            return httpx.Response(200, json={**batch, "status": self.batch_status})
+        self.assertEqual((request.method, path), ("POST", "/v1/batches"))
+        spec = json.loads(request.content)
+        self.assertEqual(spec["endpoint"], "/v1/responses")
+        self.assertEqual(spec["completion_window"], "24h")
+        batch_id = f"batch_{len(self.batches)}"
+        lines = self.files[spec["input_file_id"]].splitlines()
+        outputs, errors = [], []
+        for line in lines:
+            item = json.loads(line)
+            self.assertEqual((item["method"], item["url"]), ("POST", "/v1/responses"))
+            body = self.judge(item["body"])
+            if self.expire_at == len(self.calls):
+                errors.append({"custom_id": item["custom_id"], "error": {"code": "batch_expired"}})
+            else:
+                outputs.append({"custom_id": item["custom_id"], "response": {
+                    "status_code": 200, "request_id": f"req_{len(self.calls)}", "body": body}})
+        batch = {"id": batch_id, "input_file_id": spec["input_file_id"], "status": "validating"}
+        for kind, records in [("output", outputs), ("error", errors)]:
+            if records:
+                file_id = f"file-{len(self.files)}"
+                self.files[file_id] = b"\n".join(json.dumps(row).encode() for row in reversed(records))
+                batch[kind + "_file_id"] = file_id
+        self.batches[batch_id] = batch
+        if self.lose_reply:
+            raise httpx.ReadTimeout("lost reply", request=request)
+        return httpx.Response(200, json=batch)
+
+    def judge(self, body):
+        self.assertEqual(body["model"], "gpt-6.1-terra")
+        self.assertEqual(body["reasoning"]["effort"], "high")
         self.assertTrue(body["text"]["format"]["strict"])
         self.assertNotIn("seed", body)
         views = []
         for part in body["input"][0]["content"]:
             self.assertEqual(part["detail"], "original")
-            binary = base64.b64decode(part["image_url"].split(",")[1])
+            binary = self.files[part["file_id"]]
             with Image.open(io.BytesIO(binary)) as image:
                 views.append((image.getpixel((0, 0))[0], image.size))
         self.calls.append(views)
         value = views[-1][0]
-        if self.fail_at == len(self.calls):
+        if len(self.calls) in (self.fail_at, self.expire_at):
             rating = 7
         else:
             self.scores[value] += 1
             rating = self.scores[value] if value == 10 else 5
-        return httpx.Response(200, json={
-            "id": f"resp_{len(self.calls)}", "status": "completed", "model": body["model"],
+        return {
+            "created_at": int(time.time()), "id": f"resp_{len(self.calls)}", "status": "completed", "model": body["model"],
             "output": [{"type": "message", "role": "assistant", "content": [
                 {"type": "output_text", "text": json.dumps({"rating": rating})}]}],
             "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
-        })
+        }
 
     def run_cli(self, reference=False, *extra):
         script = mos.ROOT / ("evaluate_mos_reference.py" if reference else "evaluate_mos.py")
@@ -120,12 +175,13 @@ class OpinionTests(unittest.TestCase):
         self.fail_at = 3
         with self.assertRaises(SystemExit):
             self.run_cli(True)
-        self.assertTrue(all(row["mos"] == "" for row in self.rows("reference/summary.csv")))
+        for row in self.rows("reference/summary.csv"):
+            self.assertEqual(row["mos"] == "", row["complete_photos"] != row["photos"])
         first = self.rows("reference/summary-run-1.csv")
         pooled = next(row for row in first if row["test_set"] == "ALL")
         self.assertEqual(pooled["scored_photos"], "2")
         self.assertEqual(pooled["mos"], "")
-        self.assertFalse((self.output / "reference/summary-run-2.csv").exists())
+        self.assertTrue((self.output / "reference/summary-run-2.csv").exists())
         self.run_cli(True)
         self.assertEqual(len(self.calls), 16)  # 15 successful ratings plus one invalid answer
         for (hr, hr_size), (sr, sr_size) in self.calls:
@@ -151,6 +207,57 @@ class OpinionTests(unittest.TestCase):
         self.assertEqual(paths["msrgan/vgg-0.9"], "msrgan/vgg-0.9/ost300/run-1.csv")
         self.assertEqual(self.rows("reference/" + paths["bicubic"])[0]["image"],
                          "bicubic_outputs/ost300/001.png")
+
+    def test_original_hr_folders_match_export_ids_and_keep_source_paths(self):
+        self.photo("hr/DIV2K_valid/0801.png", 100)
+        self.photo("msrgan/pixel-only/kaggle-div2k/sr/0801.png", 60)
+        (self.root / "hr/ost300").rename(self.root / "hr/OutdoorSceneTest300")
+        (self.root / "hr/urban100").rename(self.root / "hr/HIGH x4 URban100")
+        blind = mos.discover(self.root, reference=False)
+        paired = mos.discover(self.root, reference=True)
+        self.assertEqual(len(blind), 8)
+        self.assertEqual(len(paired), 4)
+        for (_, dataset, key), (_, hr) in paired.items():
+            self.assertEqual(hr, blind["hr", dataset, key][0])
+        self.run_cli(True)
+        row = self.rows("reference/msrgan/pixel-only/urban100/run-1.csv")[0]
+        self.assertEqual(row["reference"], "hr/HIGH x4 URban100/img_001_SRF_4_HR.png")
+
+    def test_submit_poll_collect_and_expired_request(self):
+        self.batch_status = "in_progress"
+        self.expire_at = 2
+        self.run_cli(True, "--submit-only", "--batch-size", "4")
+        self.assertEqual(len(self.batches), 4)
+        self.assertEqual(len(self.calls), 15)
+        # Three candidates and two distinct HR files shared across all runs.
+        self.assertEqual(sum(data.startswith(b"\x89PNG") for data in self.files.values()), 5)
+        self.run_cli(True, "--submit-only")
+        self.run_cli(True, "--collect-only")
+        self.assertEqual(len(self.batches), 4)
+        self.batch_status = "expired"
+        with self.assertRaises(SystemExit):
+            self.run_cli(True, "--collect-only")
+        self.assertEqual(len(self.calls), 15)
+        self.batch_status = "completed"
+        self.run_cli(True)
+        self.assertEqual(len(self.calls), 16)
+        self.assertEqual(len(self.batches), 5)
+        row = self.rows("reference/msrgan/pixel-only/urban100/run-1.csv")[0]
+        self.assertIn(row["batch_id"], self.batches)
+        self.assertTrue(row["custom_id"].startswith("run-1-"))
+        self.assertTrue(row["request_id"].startswith("req_"))
+
+    def test_submission_recovery_and_polling(self):
+        self.lose_reply = True
+        with self.assertRaises(SystemExit):
+            self.run_cli()
+        self.lose_reply = False
+        self.batch_status = "in_progress"
+        with patch("mos_batch.time.sleep", side_effect=lambda delay: setattr(self, "batch_status", "completed")):
+            self.run_cli()
+        self.assertEqual(len(self.batches), 1)
+        self.assertEqual(len(self.calls), 30)
+        self.assertTrue(all(row["mos"] for row in self.rows("independent/summary.csv")))
 
     def test_bad_pairs_stop_before_calls(self):
         self.photo("bicubic/ost300/003.png", 10)
