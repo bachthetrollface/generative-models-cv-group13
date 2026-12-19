@@ -211,7 +211,7 @@ python evaluate_mos.py --dry-run
 python evaluate_mos_reference.py --dry-run
 ```
 
-Run either command to upload images, submit batches, poll every 60 seconds and write CSVs as results arrive. Each batch has a 24-hour completion window. With two SR variants and 500 HR originals, the defaults produce 15 independent batches (7,500 ratings) and 10 reference batches (5,000 ratings).
+Run either command to upload images, submit batches, poll every 60 seconds and write CSVs as results arrive. Each batch has a 24-hour completion window. With four SR variants, bicubic and HR originals covering 500 photos each, the defaults produce 30 independent batches (15,000 ratings) and 25 reference batches (12,500 ratings).
 
 ```bash
 python evaluate_mos.py
@@ -227,7 +227,7 @@ python evaluate_mos.py --collect-only
 
 Each evaluation caches uploaded image IDs across passes. Vision uploads expire after seven days. Adjust concurrent image uploads with `--workers` (default 4), requests per batch with `--batch-size` (default 500, maximum 50,000), and polling with `--poll-seconds`. The scripts also split JSONL files at 190 MB.
 
-Reports go under `runs/mos/independent/` and `runs/mos/reference/`. Rerun the original command to resume. Active jobs keep their batch IDs. If a batch expires or returns errors, the scripts keep valid scores and record failures. Rerunning submits only outstanding ratings that have no active job. Keep the output directory between runs. Choose a fresh output parent such as `--output runs/mos-sol` when changing the judge, protocol or images, or switching from older synchronous reports.
+Reports go under `runs/mos/independent/` and `runs/mos/reference/`. Rerun the original command to resume. Before the first batch submission, you can add images such as a bicubic baseline and reuse cached uploads. Once submission starts, the image list is fixed. Active jobs keep their batch IDs. If a batch expires or returns errors, the scripts keep valid scores and record failures. Rerunning submits only outstanding ratings that have no active job. Choose a fresh output parent such as `--output runs/mos-sol` when changing the judge, protocol or existing images, or switching from older synchronous reports.
 
 - `protocol.json` records the prompt, settings, order seeds and SHA-256 of each input. Seeds 42–46 control image order only. The Responses API provides no sampling seed. Report these as five repeated judgments from one model. They estimate judge variability and cannot establish agreement between human annotators.
 - `requests.csv` maps every `custom_id` to the method, test set, source paths, run and shuffled input position. Batch results can arrive in any order.

@@ -259,6 +259,26 @@ class OpinionTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 30)
         self.assertTrue(all(row["mos"] for row in self.rows("independent/summary.csv")))
 
+    def test_add_bicubic_after_upload_before_first_submission(self):
+        with patch("mos_batch.submit", side_effect=OSError("interrupted before submission")):
+            with self.assertRaises(SystemExit):
+                self.run_cli()
+        before = len(self.files)
+        manifest = self.output / "independent/protocol.json"
+        original = manifest.read_bytes()
+        self.photo("bicubic/ost300/001.png", 60)
+        self.run_cli(False, "--dry-run")
+        self.assertEqual(manifest.read_bytes(), original)
+        self.run_cli(False, "--submit-only")
+        uploads = sum(data.startswith(b"\x89PNG") for data in self.files.values())
+        self.assertEqual(uploads, before + 1)
+        self.assertIn("bicubic/ost300/001.png", json.loads(manifest.read_text())["images"])
+        self.assertEqual(self.scores[60], 5)
+        self.photo("bicubic/ost300/002.png", 61)
+        with self.assertRaises(SystemExit):
+            self.run_cli()
+        self.assertEqual(len(self.batches), 1)
+
     def test_bad_pairs_stop_before_calls(self):
         self.photo("bicubic/ost300/003.png", 10)
         with self.assertRaises(SystemExit):

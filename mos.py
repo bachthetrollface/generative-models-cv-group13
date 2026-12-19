@@ -300,8 +300,16 @@ def evaluate(args, prompt, jobs, output):
                    for pair in jobs.values() for photo in pair if photo},
     }
     manifest = output / "protocol.json"
-    if manifest.exists() and json.loads(manifest.read_text()) != protocol:
-        raise ValueError(f"Images or settings differ from {manifest}. Choose a new --output directory.")
+    saved = json.loads(manifest.read_text()) if manifest.exists() else None
+    if saved is not None and saved != protocol:
+        # Before the first submission, new candidates can safely change the shuffled order.
+        old_images = saved["images"]
+        additions_only = (old_images.items() < protocol["images"].items()
+                          and {**saved, "images": protocol["images"]} == protocol)
+        if (not additions_only or args.collect_only or any((output / "batches").glob("batch-*.json"))
+                or any(output.rglob("run-*.csv"))):
+            raise ValueError(f"Images or settings differ from {manifest}. Choose a new --output directory.")
+        print(f"Found {len(protocol['images']) - len(old_images)} new images before batch submission.")
     ratings = load_ratings(output, jobs, protocol)
     done = sum(len(rows) for rows in ratings.values())
     if done and not manifest.exists():
@@ -321,7 +329,7 @@ def evaluate(args, prompt, jobs, output):
     key = os.getenv("OPENAI_API_KEY") or dotenv_values(ROOT / ".env").get("OPENAI_API_KEY")
     if not key:
         raise ValueError("Set OPENAI_API_KEY in the environment or the repo's .env file.")
-    if not manifest.exists():
+    if saved != protocol:
         mos_batch.save_json(manifest, protocol)
     with OpenAI(api_key=key, timeout=120) as client:
         run_batches(client, args, jobs, output, ratings, protocol)
