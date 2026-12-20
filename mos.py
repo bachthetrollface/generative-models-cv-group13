@@ -8,14 +8,16 @@ import json
 import math
 import os
 import random
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from statistics import mean
 
 from dotenv import dotenv_values
-from openai import OpenAI, OpenAIError
+from openai import OpenAI, OpenAIError, RateLimitError
 from PIL import Image
 
 import mos_batch
@@ -235,6 +237,8 @@ def report(output, jobs, ratings, protocol):
 def save_batch(entry, results, index, ratings, output):
     failures = {}
     changed = set()
+    errors = entry.get("batch_errors", {}).get("data") or []
+    reason = " | ".join(f"{e.get('code')}: {e.get('message')}" for e in errors)
     for custom_id in entry["ids"]:
         row = index[custom_id]
         method, dataset, run, key = row["method"], row["test_set"], row["run"], row["id"]
@@ -242,7 +246,7 @@ def save_batch(entry, results, index, ratings, output):
         if key in rows:
             continue  # Restarted after writing some of this batch's CSVs.
         if custom_id not in results:
-            failures[custom_id] = f"No result ({entry['status']})"
+            failures[custom_id] = reason or f"No result ({entry['status']})"
             continue
         try:
             score = parse_rating(results[custom_id])
@@ -255,7 +259,8 @@ def save_batch(entry, results, index, ratings, output):
         rows = sorted(ratings[group].values(), key=lambda row: int(row["position"]))
         write_csv(run_path(output, *group), rows)
     entry["failures"] = failures
-    print(f"{entry['batch_id']} {entry['status']}: {len(failures)} missing or invalid", flush=True)
+    detail = reason or f"{len(failures)} missing or invalid"
+    print(f"{entry['batch_id']} {entry['status']}: {detail}", flush=True)
 
 
 def run_batches(client, args, jobs, output, ratings, protocol):
@@ -272,18 +277,63 @@ def run_batches(client, args, jobs, output, ratings, protocol):
         method, dataset, key = row["method"], row["test_set"], row["id"]
         if custom_id not in reserved and key not in ratings[method, dataset, row["run"]]:
             pending[custom_id] = jobs[method, dataset, key]
-    if pending and not args.collect_only:
-        images = mos_batch.upload_images(client, directory, pending.values(), args.workers)
-        bodies = batch_bodies(pending, images, protocol)
-        active.update(mos_batch.submit(client, directory, bodies, args.batch_size))
-    if args.submit_only:
-        print(f"{len(active)} batches submitted or awaiting collection", flush=True)
-        return
     failed = 0
-    for entry, results in mos_batch.collect(client, active, args.poll_seconds, args.collect_only):
-        save_batch(entry, results, index, ratings, output)
-        failed += len(entry["failures"])
-        report(output, jobs, ratings, protocol)
+    stop_submission = False
+    while active or pending:
+        retry = {}
+        for entry, results in mos_batch.collect(client, active, args.submit_only):
+            save_batch(entry, results, index, ratings, output)
+            errors = entry.get("batch_errors", {}).get("data") or []
+            if (not args.collect_only and entry["status"] == "failed" and not results
+                    and all(error.get("code") in mos_batch.RETRYABLE_ERRORS for error in errors)):
+                for key in entry["failures"]:
+                    row = index[key]
+                    retry[key] = jobs[row["method"], row["test_set"], row["id"]]
+            else:
+                failed += len(entry["failures"])
+                if entry["status"] == "failed" and entry["failures"] and not args.collect_only:
+                    # Checkpoint the failure before stopping further submissions.
+                    stop_submission = True
+            report(output, jobs, ratings, protocol)
+        if stop_submission:
+            break
+        if args.collect_only:
+            if active:
+                print(f"{len(active)} batches pending", flush=True)
+            break
+        if retry:
+            pending = {**retry, **pending}
+            print(f"Retrying {len(retry)} rejected ratings in {mos_batch.RETRY_SECONDS}s.", flush=True)
+            time.sleep(mos_batch.RETRY_SECONDS)
+            continue
+        # A batch ID alone does not mean the API has accepted the input file.
+        if any(b["status"] == "validating" for b in active.values()):
+            time.sleep(min(5, args.poll_seconds))
+            continue
+        if pending and len(active) < mos_batch.MAX_ACTIVE:
+            group = dict(islice(pending.items(), args.batch_size))
+            images = mos_batch.upload_images(client, directory, group.values(), args.workers)
+            bodies = batch_bodies(group, images, protocol)
+            try:
+                submitted = mos_batch.submit(client, directory, bodies, args.batch_size, len(active))
+            except RateLimitError as exc:
+                if exc.code == "insufficient_quota":
+                    raise
+                print(f"{exc}. Retrying in {mos_batch.RETRY_SECONDS}s.", flush=True)
+                time.sleep(mos_batch.RETRY_SECONDS)
+                continue
+            if submitted:
+                path, entry = submitted
+                active[path] = entry
+                for key in entry["ids"]:
+                    del pending[key]
+                continue  # Check this submission before attempting the next one.
+        if args.submit_only:
+            print(f"{len(active)} batches pending, {len(pending)} ratings still local.", flush=True)
+            break
+        if active or pending:
+            print(f"{len(active)} batches pending, {len(pending)} ratings waiting for a slot.", flush=True)
+            time.sleep(args.poll_seconds)
     if failed:
         raise ValueError(f"{failed} ratings missing. See {directory} for errors. "
                          "Rerun the original command to submit only missing ratings.")
@@ -343,12 +393,12 @@ def main(mode, prompt, argv=None):
     parser.add_argument("--results", type=Path, default=default_root, help="Root of the method folders")
     parser.add_argument("--output", type=Path, default=ROOT / "runs/mos", help="Parent of mode reports")
     parser.add_argument("--model", default="gpt-6.1-terra")
-    parser.add_argument("--workers", type=int, default=4, help="Maximum concurrent image uploads")
+    parser.add_argument("--workers", type=int, default=12, help="Maximum concurrent image uploads (default 12)")
     parser.add_argument("--batch-size", type=int, default=500, help="Maximum ratings per JSONL batch")
     parser.add_argument("--poll-seconds", type=int, default=60, help="Delay between batch status checks")
     parser.add_argument("--seed", type=int, default=42, help="First shuffle seed (image order only)")
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--submit-only", action="store_true", help="Submit pending ratings and exit")
+    action.add_argument("--submit-only", action="store_true", help="Fill available slots and exit after validation")
     action.add_argument("--collect-only", action="store_true", help="Fetch finished batches once without submitting")
     action.add_argument("--dry-run", action="store_true", help="Check images and count calls offline")
     args = parser.parse_args(argv)

@@ -12,13 +12,15 @@ from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from email.parser import BytesParser
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from unittest.mock import call, patch
 
 import httpx
 from openai import OpenAI
 from PIL import Image
 
 import mos
+import mos_batch
 
 
 class OpinionTests(unittest.TestCase):
@@ -33,6 +35,9 @@ class OpinionTests(unittest.TestCase):
         self.files = {}
         self.batches = {}
         self.batch_status = "completed"
+        self.events = []
+        self.reject = []
+        self.statuses = {}
         self.expire_at = None
         self.lose_reply = False
         self.photo("hr/urban100/img_001_SRF_4_HR.png", 100, (19, 17))
@@ -70,12 +75,25 @@ class OpinionTests(unittest.TestCase):
                                             "has_more": False})
         if path.startswith("/v1/batches/"):
             batch = self.batches[path.split("/")[-1]]
-            return httpx.Response(200, json={**batch, "status": self.batch_status})
+            states = self.statuses.get(batch["id"])
+            status = states.pop(0) if states else ("failed" if "errors" in batch else self.batch_status)
+            self.events.append((batch["id"], status))
+            return httpx.Response(200, json={**batch, "status": status})
         self.assertEqual((request.method, path), ("POST", "/v1/batches"))
         spec = json.loads(request.content)
         self.assertEqual(spec["endpoint"], "/v1/responses")
         self.assertEqual(spec["completion_window"], "24h")
         batch_id = f"batch_{len(self.batches)}"
+        self.events.append((batch_id, "submit"))
+        if self.reject:
+            code = self.reject.pop(0)
+            error = {"code": code, "message": "Unable to reserve batch capacity."}
+            if code == "rate_limit_exceeded":
+                return httpx.Response(429, json={"error": error})
+            batch = {"id": batch_id, "input_file_id": spec["input_file_id"],
+                     "status": "validating", "errors": {"data": [error]}}
+            self.batches[batch_id] = batch
+            return httpx.Response(200, json=batch)
         lines = self.files[spec["input_file_id"]].splitlines()
         outputs, errors = [], []
         for line in lines:
@@ -226,14 +244,14 @@ class OpinionTests(unittest.TestCase):
     def test_submit_poll_collect_and_expired_request(self):
         self.batch_status = "in_progress"
         self.expire_at = 2
-        self.run_cli(True, "--submit-only", "--batch-size", "4")
-        self.assertEqual(len(self.batches), 4)
+        self.run_cli(True, "--submit-only", "--batch-size", "5")
+        self.assertEqual(len(self.batches), 3)
         self.assertEqual(len(self.calls), 15)
         # Three candidates and two distinct HR files shared across all runs.
         self.assertEqual(sum(data.startswith(b"\x89PNG") for data in self.files.values()), 5)
         self.run_cli(True, "--submit-only")
         self.run_cli(True, "--collect-only")
-        self.assertEqual(len(self.batches), 4)
+        self.assertEqual(len(self.batches), 3)
         self.batch_status = "expired"
         with self.assertRaises(SystemExit):
             self.run_cli(True, "--collect-only")
@@ -241,11 +259,88 @@ class OpinionTests(unittest.TestCase):
         self.batch_status = "completed"
         self.run_cli(True)
         self.assertEqual(len(self.calls), 16)
-        self.assertEqual(len(self.batches), 5)
+        self.assertEqual(len(self.batches), 4)
         row = self.rows("reference/msrgan/pixel-only/urban100/run-1.csv")[0]
         self.assertIn(row["batch_id"], self.batches)
         self.assertTrue(row["custom_id"].startswith("run-1-"))
         self.assertTrue(row["request_id"].startswith("req_"))
+
+    def test_wait_for_validation_and_retry_same_requests_first(self):
+        self.reject = ["token_limit_exceeded", "token_limit_exceeded"]
+        self.statuses["batch_0"] = ["validating", "failed"]
+        with patch("mos.time.sleep") as wait:
+            self.run_cli(True, "--batch-size", "5")
+        self.assertEqual(wait.call_args_list, [call(5), call(120), call(120)])
+        self.assertEqual(self.events[:7], [
+            ("batch_0", "submit"), ("batch_0", "validating"), ("batch_0", "failed"),
+            ("batch_1", "submit"), ("batch_1", "failed"),
+            ("batch_2", "submit"), ("batch_2", "completed")])
+        inputs = [self.files[b["input_file_id"]] for b in self.batches.values()]
+        self.assertEqual(len(set(inputs[:3])), 1)
+        self.assertEqual(len(self.calls), 15)
+        records = [json.loads(p.read_text()) for p in (self.output / "reference/batches").glob("batch-*.json")]
+        self.assertTrue(all(r["collected"] for r in records))
+        self.assertEqual(sum(r["status"] == "failed" for r in records), 2)
+        self.assertTrue(all(row["mos"] for row in self.rows("reference/summary.csv")))
+
+    def test_rate_limit_during_creation(self):
+        self.reject = ["rate_limit_exceeded"]
+        with patch("mos.time.sleep") as wait:
+            self.run_cli()
+        wait.assert_called_once_with(120)
+        self.assertEqual(len(self.calls), 30)
+
+    def test_invalid_batch_stops_before_next_submission(self):
+        self.reject = ["invalid_request_error"]
+        with patch("mos.time.sleep") as wait, self.assertRaises(SystemExit):
+            self.run_cli(True, "--batch-size", "5")
+        wait.assert_not_called()
+        self.assertEqual(len(self.batches), 1)
+        record = next((self.output / "reference/batches").glob("batch-*.json"))
+        self.assertTrue(json.loads(record.read_text())["collected"])
+
+    def test_collect_only_never_retries(self):
+        self.batch_status = "in_progress"
+        self.run_cli(True, "--submit-only")
+        batch = self.batches["batch_0"]
+        del batch["output_file_id"]
+        batch["errors"] = {"data": [{"code": "token_limit_exceeded"}]}
+        with patch("mos.time.sleep") as wait, self.assertRaises(SystemExit):
+            self.run_cli(True, "--collect-only")
+        wait.assert_not_called()
+        self.assertEqual(len(self.batches), 1)
+
+    def test_slots_shared_across_evaluators_and_restarts(self):
+        self.batch_status = "in_progress"
+        self.run_cli(False, "--submit-only", "--batch-size", "15")
+        self.scores.clear()  # Restart the mock's 1–5 sequence for the other evaluator.
+        self.run_cli(True, "--submit-only", "--batch-size", "5")
+        self.run_cli(True, "--submit-only", "--batch-size", "5")
+        self.assertEqual(len(self.batches), 3)
+        self.assertEqual(len(self.calls), 35)
+        self.statuses["batch_0"] = ["completed", "completed"]
+        self.run_cli(True, "--submit-only", "--batch-size", "5")
+        self.assertEqual(len(self.batches), 4)
+        self.assertEqual(len(self.calls), 40)
+        self.batch_status = "completed"
+        self.run_cli(True)
+        self.run_cli()
+        self.assertEqual(len(self.calls), 45)
+
+    def test_refill_only_after_a_batch_finishes(self):
+        self.batch_status = "in_progress"
+
+        def finish(delay):
+            self.assertEqual(delay, 60)
+            self.assertEqual(len(self.batches), 3)
+            self.batch_status = "completed"
+
+        with patch("mos.time.sleep", side_effect=finish) as wait:
+            self.run_cli(False, "--batch-size", "8")
+        wait.assert_called_once_with(60)
+        self.assertLess(self.events.index(("batch_0", "in_progress")), self.events.index(("batch_1", "submit")))
+        self.assertLess(self.events.index(("batch_0", "completed")), self.events.index(("batch_3", "submit")))
+        self.assertEqual(len(self.calls), 30)
 
     def test_submission_recovery_and_polling(self):
         self.lose_reply = True
@@ -278,6 +373,26 @@ class OpinionTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_cli()
         self.assertEqual(len(self.batches), 1)
+
+    def test_upload_refills_free_worker_and_saves_successes_on_error(self):
+        pairs = [(photo, None) for photo, _ in mos.discover(self.root, reference=True).values()]
+        first, second, third = [photo for photo, _ in pairs]
+        third_started = Event()
+
+        def upload(client, photo, size):
+            if photo == first:
+                self.assertTrue(third_started.wait(5), "A slow upload blocked the free worker")
+                raise OSError("failed upload")
+            if photo == third:
+                third_started.set()
+            return {"id": photo.sha256, "expires_at": time.time() + 604800}
+
+        self.output.mkdir()
+        with patch("mos_batch.upload_photo", side_effect=upload), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(OSError, "failed upload"):
+                mos_batch.upload_images(None, self.output, pairs, 2)
+        cache = json.loads((self.output / "images.json").read_text())
+        self.assertEqual({value["id"] for value in cache.values()}, {second.sha256, third.sha256})
 
     def test_bad_pairs_stop_before_calls(self):
         self.photo("bicubic/ost300/003.png", 10)

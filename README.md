@@ -218,14 +218,20 @@ python evaluate_mos.py
 python evaluate_mos_reference.py
 ```
 
-To close the terminal after submission, use `--submit-only`. Later, use `--collect-only` for one status check and download of finished batches. Both options work with either script.
+Both scripts share a limit of three in-flight batches under the same `--output` parent. Each submits one batch and waits through validation before sending another. When the queue is full, the scripts poll for a free slot. Other output directories and external jobs can still consume the model's queued input-token allowance.
+
+If the API rejects a batch for capacity, the evaluator records the error and waits 120 seconds before retrying those ratings first. It repeats this delay until accepted. If a single batch keeps exceeding capacity with no other jobs running, stop the script and resume with a smaller `--batch-size`.
+
+Use `--submit-only` to fill available slots and exit after validation. This can leave ratings waiting locally. Use `--collect-only` for one status check and download of finished batches without submitting or retrying. Run normally to process the remaining queue.
 
 ```bash
 python evaluate_mos.py --submit-only
 python evaluate_mos.py --collect-only
 ```
 
-Each evaluation caches uploaded image IDs across passes. Vision uploads expire after seven days. Adjust concurrent image uploads with `--workers` (default 4), requests per batch with `--batch-size` (default 500, maximum 50,000), and polling with `--poll-seconds`. The scripts also split JSONL files at 190 MB.
+Each evaluation caches uploaded image IDs across passes. Vision uploads expire after seven days. Adjust concurrent file uploads with `--workers` (default 12), requests per batch with `--batch-size` (default 500, maximum 50,000), and polling with `--poll-seconds`. The scripts also split JSONL files at 190 MB.
+
+To change upload concurrency mid-run, press Ctrl+C once, wait for the process to exit, then repeat the command with the new `--workers` value and the same output directory. The uploader reuses valid cached files and prints average images per minute for the current session.
 
 Reports go under `runs/mos/independent/` and `runs/mos/reference/`. Rerun the original command to resume. Before the first batch submission, you can add images such as a bicubic baseline and reuse cached uploads. Once submission starts, the image list is fixed. Active jobs keep their batch IDs. If a batch expires or returns errors, the scripts keep valid scores and record failures. Rerunning submits only outstanding ratings that have no active job. Choose a fresh output parent such as `--output runs/mos-sol` when changing the judge, protocol or existing images, or switching from older synchronous reports.
 
