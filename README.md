@@ -218,7 +218,7 @@ python evaluate_mos.py
 python evaluate_mos_reference.py
 ```
 
-Both scripts share a limit of three in-flight batches under the same `--output` parent. Each submits one batch and waits through validation before sending another. When the queue is full, the scripts poll for a free slot. Other output directories and external jobs can still consume the model's queued input-token allowance.
+Both scripts share a limit of one in-flight batch under the same `--output` parent, set by `MAX_ACTIVE` in `mos_batch.py`. Each submits one batch and waits through validation before sending another. When the queue is full, the scripts poll for a free slot. Other output directories and external jobs can still consume the model's queued input-token allowance.
 
 If the API rejects a batch for capacity, the evaluator records the error and waits 120 seconds before retrying those ratings first. It repeats this delay until accepted. If a single batch keeps exceeding capacity with no other jobs running, stop the script and resume with a smaller `--batch-size`.
 
@@ -233,9 +233,15 @@ Each evaluation caches uploaded image IDs across passes. Vision uploads expire a
 
 To change upload concurrency mid-run, press Ctrl+C once, wait for the process to exit, then repeat the command with the new `--workers` value and the same output directory. The uploader reuses valid cached files and prints average images per minute for the current session.
 
-Reports go under `runs/mos/independent/` and `runs/mos/reference/`. Rerun the original command to resume. Before the first batch submission, you can add images such as a bicubic baseline and reuse cached uploads. Once submission starts, the image list is fixed. Active jobs keep their batch IDs. If a batch expires or returns errors, the scripts keep valid scores and record failures. Rerunning submits only outstanding ratings that have no active job. Choose a fresh output parent such as `--output runs/mos-sol` when changing the judge, protocol or existing images, or switching from older synchronous reports.
+### Add a baseline or more images
 
-- `protocol.json` records the prompt, settings, order seeds and SHA-256 of each input. Seeds 42–46 control image order only. The Responses API provides no sampling seed. Report these as five repeated judgments from one model. They estimate judge variability and cannot establish agreement between human annotators.
+Keep the original inputs in place and add new images under a new method folder such as `results/new-baseline/urban100/sr/img_001.png`, or add new IDs to an existing test set. Use the same results root, output parent and judge settings as before. Rerun each command with `--dry-run` to preview the new rating count, then rerun normally. The scripts discover additions at startup. A baseline of 500 images adds 2,500 ratings per mode when all original HR images are already present.
+
+Each run keeps its existing request IDs and positions. The scripts shuffle each group of new candidates separately and append it to the run. Completed ratings and outstanding batches are reused. The scripts also resume any earlier missing ratings without an active batch. Changing or removing an existing input, changing the judge or protocol, or switching from older synchronous reports requires a fresh output parent such as `--output runs/mos-sol`.
+
+Reports go under `runs/mos/independent/` and `runs/mos/reference/`.
+
+- `protocol.json` records the prompt, settings, order seeds and SHA-256 of each input. After the first addition, `image_additions` records each group of added paths in order. Seeds 42–46 control image order only. The Responses API provides no sampling seed. Report these as five repeated judgments from one model. They estimate judge variability and cannot establish agreement between human annotators.
 - `requests.csv` maps every `custom_id` to the method, test set, source paths, run and shuffled input position. Batch results can arrive in any order.
 - `batches/` holds the upload cache and one JSON record per submission, including file IDs, status, request IDs and failures. Match failed IDs to `requests.csv` to identify affected photos.
 - `<method>/<test-set>/run-1.csv` through `run-5.csv` record image paths, scores, run and position, timestamps, returned model, batch ID, custom ID, API request and response IDs, and token counts.

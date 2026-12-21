@@ -241,6 +241,7 @@ class OpinionTests(unittest.TestCase):
         row = self.rows("reference/msrgan/pixel-only/urban100/run-1.csv")[0]
         self.assertEqual(row["reference"], "hr/HIGH x4 URban100/img_001_SRF_4_HR.png")
 
+    @patch.object(mos_batch, "MAX_ACTIVE", 3)
     def test_submit_poll_collect_and_expired_request(self):
         self.batch_status = "in_progress"
         self.expire_at = 2
@@ -310,6 +311,7 @@ class OpinionTests(unittest.TestCase):
         wait.assert_not_called()
         self.assertEqual(len(self.batches), 1)
 
+    @patch.object(mos_batch, "MAX_ACTIVE", 3)
     def test_slots_shared_across_evaluators_and_restarts(self):
         self.batch_status = "in_progress"
         self.run_cli(False, "--submit-only", "--batch-size", "15")
@@ -327,6 +329,7 @@ class OpinionTests(unittest.TestCase):
         self.run_cli()
         self.assertEqual(len(self.calls), 45)
 
+    @patch.object(mos_batch, "MAX_ACTIVE", 3)
     def test_refill_only_after_a_batch_finishes(self):
         self.batch_status = "in_progress"
 
@@ -370,9 +373,84 @@ class OpinionTests(unittest.TestCase):
         self.assertIn("bicubic/ost300/001.png", json.loads(manifest.read_text())["images"])
         self.assertEqual(self.scores[60], 5)
         self.photo("bicubic/ost300/002.png", 61)
-        with self.assertRaises(SystemExit):
-            self.run_cli()
+        self.run_cli()
+        self.assertEqual(len(self.batches), 2)
+        self.assertEqual(self.scores[60], 5)
+        self.assertEqual(self.scores[61], 5)
+
+    def test_incremental_baseline_preserves_completed_runs_and_batches(self):
+        for reference, mode in [(False, "independent"), (True, "reference")]:
+            with self.subTest(mode=mode):
+                self.scores.clear()
+                self.run_cli(reference)
+                root = self.output / mode
+                before = len(self.calls)
+                uploads = sum(data.startswith(b"\x89PNG") for data in self.files.values())
+                originals = {p: p.read_bytes() for p in [*root.rglob("run-*.csv"),
+                             *(root / "batches").glob("batch-*.json")]}
+                index = self.rows(f"{mode}/requests.csv")
+                baseline = f"extra-{mode}"
+                value = 75 if reference else 65
+                self.photo(f"{baseline}/ost300/sr/001.png", value)
+                self.photo(f"{baseline}/urban100/sr/img_001.png", value + 1)
+                self.run_cli(reference)
+                self.assertEqual(len(self.calls), before + 10)
+                self.assertEqual(sum(data.startswith(b"\x89PNG") for data in self.files.values()), uploads + 2)
+                self.assertEqual([self.scores[value], self.scores[value + 1]], [5, 5])
+                self.assertTrue(all(p.read_bytes() == data for p, data in originals.items()))
+                expanded = self.rows(f"{mode}/requests.csv")
+                self.assertEqual([row for row in expanded if row["method"] != baseline], index)
+                self.assertEqual(len(expanded), len(index) + 10)
+                self.photo(f"{baseline}/ost300/sr/002.png", value + 2)
+                self.run_cli(reference)
+                self.run_cli(reference)
+                self.assertEqual(len(self.calls), before + 15)
+                final = self.rows(f"{mode}/requests.csv")
+                self.assertEqual([row for row in final if not (row["method"] == baseline
+                                  and row["id"] == "002")], expanded)
+                for run in range(1, 6):
+                    rows = self.rows(f"{mode}/{baseline}/ost300/run-{run}.csv")
+                    self.assertEqual([row["id"] for row in rows], ["001", "002"])
+                summary = next(row for row in self.rows(f"{mode}/summary.csv")
+                               if row["method"] == baseline and row["test_set"] == "ALL")
+                self.assertEqual((summary["complete_photos"], summary["mos"]), ("3", "5"))
+
+    @patch.object(mos_batch, "MAX_ACTIVE", 1)
+    def test_incremental_while_batch_active_and_collect_only(self):
+        self.batch_status = "in_progress"
+        self.run_cli(True, "--submit-only")
+        old = self.rows("reference/requests.csv")
+        self.photo("baseline/ost300/001.png", 64)
+        self.run_cli(True, "--collect-only")
         self.assertEqual(len(self.batches), 1)
+        self.run_cli(True, "--submit-only")
+        self.assertEqual(len(self.batches), 1)
+        self.assertEqual(len(self.calls), 15)
+        self.batch_status = "completed"
+        self.run_cli(True)
+        self.assertEqual(len(self.batches), 2)
+        self.assertEqual(len(self.calls), 20)
+        self.assertEqual([r for r in self.rows("reference/requests.csv") if r["method"] != "baseline"], old)
+        row = self.rows("reference/msrgan/pixel-only/urban100/run-1.csv")[0]
+        self.assertEqual(row["batch_id"], "batch_0")
+        self.assertTrue(all(row["mos"] for row in self.rows("reference/summary.csv")))
+
+    def test_additions_cannot_hide_removed_changed_images_or_settings(self):
+        self.run_cli(True)
+        manifest = self.output / "reference/protocol.json"
+        original = manifest.read_bytes()
+        self.photo("baseline/ost300/001.png", 64)
+        with self.assertRaises(SystemExit):
+            self.run_cli(True, "--seed", "99")
+        path = self.root / "msrgan/pixel-only/ost300/sr/002.png"
+        path.unlink()
+        with self.assertRaises(SystemExit):
+            self.run_cli(True)
+        self.photo(path, 45)
+        with self.assertRaises(SystemExit):
+            self.run_cli(True)
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(len(self.calls), 15)
 
     def test_upload_refills_free_worker_and_saves_successes_on_error(self):
         pairs = [(photo, None) for photo, _ in mos.discover(self.root, reference=True).values()]

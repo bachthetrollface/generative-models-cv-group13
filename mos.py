@@ -101,10 +101,22 @@ def discover(root, reference):
 
 def request_index(jobs, root, protocol):
     """Include every planned ID so even failed requests can be traced to an image."""
+    # Older manifests have one original shuffle. Append later groups without
+    # moving any request already recorded in a batch, CSV, or previous index.
+    additions = protocol.get("image_additions", [])
+    group_for = {path: i for i, paths in enumerate(additions, 1) for path in paths}
+    groups = [[] for _ in range(len(additions) + 1)]
+    for job in sorted(jobs):
+        path = str(jobs[job][0].path.relative_to(root))
+        groups[group_for.get(path, 0)].append(job)
     rows = {}
     for run, seed in zip(RUNS, protocol["order_seeds"]):
-        order = sorted(jobs)
-        random.Random(seed).shuffle(order)
+        rng = random.Random(seed)
+        order = []
+        for group in groups:
+            shuffled = group.copy()
+            rng.shuffle(shuffled)
+            order.extend(shuffled)
         for position, job in enumerate(order, 1):
             method, dataset, key = job
             photo, hr = jobs[job]
@@ -351,15 +363,21 @@ def evaluate(args, prompt, jobs, output):
     }
     manifest = output / "protocol.json"
     saved = json.loads(manifest.read_text()) if manifest.exists() else None
-    if saved is not None and saved != protocol:
-        # Before the first submission, new candidates can safely change the shuffled order.
+    if saved is not None:
+        if "image_additions" in saved:
+            protocol["image_additions"] = saved["image_additions"]
         old_images = saved["images"]
-        additions_only = (old_images.items() < protocol["images"].items()
-                          and {**saved, "images": protocol["images"]} == protocol)
-        if (not additions_only or args.collect_only or any((output / "batches").glob("batch-*.json"))
-                or any(output.rglob("run-*.csv"))):
-            raise ValueError(f"Images or settings differ from {manifest}. Choose a new --output directory.")
-        print(f"Found {len(protocol['images']) - len(old_images)} new images before batch submission.")
+        if {**protocol, "images": old_images} != saved:
+            raise ValueError(f"Settings differ from {manifest}. Choose a new --output directory.")
+        for path, digest in old_images.items():
+            if protocol["images"].get(path) != digest:
+                raise ValueError(f"Missing or changed image: {path}. Restore it or choose a new --output directory.")
+        added = sorted(protocol["images"].keys() - old_images.keys())
+        if added:
+            protocol["image_additions"] = [*saved.get("image_additions", []), added]
+            candidates = sum(str(photo.path.relative_to(args.results)) not in old_images
+                             for photo, _ in jobs.values())
+            print(f"Found {candidates} new candidates ({candidates * len(RUNS)} new ratings).")
     ratings = load_ratings(output, jobs, protocol)
     done = sum(len(rows) for rows in ratings.values())
     if done and not manifest.exists():
@@ -368,8 +386,8 @@ def evaluate(args, prompt, jobs, output):
     print(f"{args.mode}: {len(jobs)} images × {len(RUNS)} runs = {total} ratings. "
           f"{done} saved, {total - done} pending. Output: {output}", flush=True)
     if args.dry_run:
-        print(f"Full evaluation: {math.ceil(total / args.batch_size)} batches of up to "
-              f"{args.batch_size} requests before file-size splitting. Judge: {args.model}.")
+        print(f"Unsaved ratings: {math.ceil((total - done) / args.batch_size)} batches of up to "
+              f"{args.batch_size} before accounting for active jobs and file-size splitting. Judge: {args.model}.")
         return
     if done == total:
         report(output, jobs, ratings, protocol)
@@ -381,6 +399,8 @@ def evaluate(args, prompt, jobs, output):
         raise ValueError("Set OPENAI_API_KEY in the environment or the repo's .env file.")
     if saved != protocol:
         mos_batch.save_json(manifest, protocol)
+        if saved is not None:
+            report(output, jobs, ratings, protocol)
     with OpenAI(api_key=key, timeout=120) as client:
         run_batches(client, args, jobs, output, ratings, protocol)
 
